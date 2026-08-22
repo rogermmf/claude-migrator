@@ -48,15 +48,39 @@ a small page in your default browser.
 
 ## How it works
 
-- Reads Cowork data from `%APPDATA%\Claude` (Windows) or
-  `~/Library/Application Support/Claude` (macOS), and Claude Code from `~/.claude` +
-  `~/.claude.json` — resolved via environment variables, so it works for any user.
-- Cross-OS path rewriting through tokenized roots (cowork, claude_code, home).
+- Reads Cowork data from `%APPDATA%\Claude` (Windows, including the MSIX
+  `LocalCache\Roaming\Claude` redirect) or `~/Library/Application Support/Claude`
+  (macOS), and Claude Code from `~/.claude` + `~/.claude.json` — resolved via
+  environment variables, so it works for any user.
+- Also backs up Claude's **user-files folder** — artifacts, scheduled-task results
+  and the project working folders Claude now creates under `Projects/` — at
+  `~/Claude`, or `~/Documents/Claude` on legacy installs. Scheduled-task paths are
+  rewritten so tasks keep running, and on import the folder lands where the
+  *destination* machine's Claude looks for it (so a legacy backup still works on a
+  current install).
+- Cross-OS path rewriting through tokenized roots (cowork, claude_code, home,
+  user files).
 - **Merge-safe import** by default — adds your memory/skills/sessions into the new
   machine's Claude and never disturbs your current login or Projects.
-- Excludes host-locked / bloat: `vm_bundles`, credentials, caches, `node_modules`.
-- In the per-project picker, projects are labelled by their **connected folder name**
-  (the live Cowork project titles are fetched from the server and aren't stored on disk).
+- Excludes host-locked / bloat: `vm_bundles`, the downloaded `claude-code` runtime,
+  caches, `node_modules`.
+- **Claude's credentials never travel.** Inside Claude's own folders, live
+  credential material — `host-creds-*.json` (inference tokens),
+  `ccd-session-secrets/` (cloud provider credentials), `.credentials.json`,
+  `.audit-key`, browser pairing tokens and the device identity files — is excluded
+  from the archive *and* refused on import at **every depth**, in both merge and
+  replace mode, so an archive made by an older version cannot reintroduce it. The
+  sign-in fields of `~/.claude.json` are stripped too, and if that file can't be
+  read it is left out rather than copied blind. You sign in again on the new machine.
+  **Two things do travel, by design:** your MCP server configuration — *including any
+  API keys you put in a server's `env`* — and the contents of any data folders you
+  choose to back up. So treat the `.zip` as sensitive: it is only as private as the
+  folders and connector configs you put in it.
+- Projects are labelled with their **real names** from Claude's on-disk space
+  registry (`spaces.json`), falling back to the connected folder name.
+- Your claude.ai chats, Claude Design projects and **remote (cloud) Cowork sessions**
+  live in your Claude account and follow you automatically — this tool covers what is
+  on the machine.
 
 ## Build from source
 
@@ -70,11 +94,6 @@ go test ./...              # run the self-tests
 
 Tagging a release (`git tag vX.Y.Z && git push --tags`) triggers the GitHub Actions
 workflow, which builds both targets and attaches them to the Release.
-
-## Privacy
-
-Everything runs locally. It reads your Claude data only to build the package you ask
-for, writes only that `.zip`, and makes no network calls and sends no telemetry.
 
 ## Privacy
 

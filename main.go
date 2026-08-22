@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 )
 
-const VERSION = "3.30.0"
+const VERSION = "3.31.0"
 
 const TOOL = "Finessed Claude Migrator"
 

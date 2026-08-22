@@ -90,6 +90,10 @@ func runUI() {
 			}
 		}
 	}
+	// remember what this machine's Claude root actually resolved to (including the
+	// MSIX redirect and the non-C: drive sweep above) so the user-files fallbacks
+	// still apply to a perfectly normal install that is not on the default path
+	registerMachineCoworkRoot(cowork)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/assets/finessed.png", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
@@ -162,7 +166,13 @@ func runUI() {
 	})
 	mux.HandleFunc("/api/scan", func(w http.ResponseWriter, r *http.Request) {
 		projects := enumerateConnections(cowork, cc, ccj, true)
+		// the user-files folder (artifacts, scheduled tasks, project folders) is
+		// part of the core backup, so the size shown for "just Claude core" has
+		// to include it -- otherwise the number quietly understates the archive
 		soul := dirSizeExcluding(cowork, excludeDirs, excludeGlobs) + dirSizeExcluding(cc, excludeDirs, excludeGlobs)
+		if uf := userFilesRoot(cowork, home); uf != "" {
+			soul += dirSizeExcluding(uf, userFilesExcludeDirs(), userFilesExcludeGlobs())
+		}
 		writeJSONHTTP(w, map[string]interface{}{"projects": projects, "soulBytes": soul, "warnings": probeLayout(cowork)})
 	})
 	mux.HandleFunc("/api/export", func(w http.ResponseWriter, r *http.Request) {
@@ -300,7 +310,7 @@ textarea{width:100%;height:62px;background:#15171a;color:#e6e6e6;border:1px soli
 <div id="panel-export">
  <div class="intro">Run this on the computer you are LEAVING. First scan your system, then pack Claude into a single .zip you carry to the other computer.</div>
  <div class="row" style="margin-top:4px"><button id="e_scan" class="scanbtn" onclick="scanConns()">Scan my system</button><span id="e_scanstatus" class="scanline">Not scanned yet &mdash; start here.</span></div><div id="e_warn"></div>
- <div class="note">Your claude.ai chats and <b>Claude Design</b> projects live in your Claude account and are backed up in Claude&rsquo;s cloud automatically &mdash; this tool backs up what lives on <i>this computer</i>. Connector logins are machine-bound and are <b>not</b> migrated (prevents cross-machine mixing); after import you&rsquo;ll get a list of connectors to reconnect.</div>
+ <div class="note">Your claude.ai chats, <b>Claude Design</b> projects and <b>remote (cloud) Cowork sessions</b> live in your Claude account and follow you to any device automatically &mdash; this tool backs up what lives on <i>this computer</i>: local Cowork and Code sessions, project memory, skills, plugins, artifacts and scheduled tasks. Connector logins are machine-bound and are <b>not</b> migrated (prevents cross-machine mixing); after import you&rsquo;ll get a list of connectors to reconnect. Credentials are never written into the backup.</div>
  <div class="chkhelp" style="margin-left:0">This only <b>reads</b> your computer to find your projects, their connected folders and total size. It never changes, moves or deletes any file. Everything below stays locked until the scan finishes.</div>
  <div id="e_gate" class="gated">
   <div class="row"><label>Cowork/Desktop folder</label><input type="text" id="e_cowork"><button class="sec" onclick="browse('e_cowork')">Browse</button></div>

@@ -44,6 +44,25 @@ func looksLikeText(path string) bool {
 	return true
 }
 
+// skipWalkDir is the single decision point for every tree walk in the tool.
+//
+// A plain key in exDirs matches a directory name at ANY depth. A key written
+// "/name" matches only at depth 1 of THIS walk, which is how Claude's downloaded
+// "claude-code" runtime is excluded from the data-folder root without also
+// dropping a plugin, or a folder of the user's own, that happens to share the
+// name. Because the rule is carried in the exclusion set rather than in a global,
+// only the callers that walk a whole captured root opt into it -- walks over the
+// user's own folders never see it.
+func skipWalkDir(rel, name string, exDirs map[string]bool, exGlobs []string) bool {
+	if rel == "." || rel == "" {
+		return false
+	}
+	if exDirs[name] || matchGlob(name, exGlobs) {
+		return true
+	}
+	return rel == name && exDirs["/"+name]
+}
+
 func matchGlob(name string, globs []string) bool {
 	for _, g := range globs {
 		if ok, _ := filepath.Match(g, name); ok {
@@ -78,7 +97,7 @@ func copyTree(src, dst string, exDirs map[string]bool, exGlobs []string) (int, i
 		}
 		rel, _ := filepath.Rel(src, p)
 		if d.IsDir() {
-			if rel != "." && (exDirs[d.Name()] || matchGlob(d.Name(), exGlobs)) {
+			if skipWalkDir(rel, d.Name(), exDirs, exGlobs) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -101,12 +120,19 @@ func copyTree(src, dst string, exDirs map[string]bool, exGlobs []string) (int, i
 	return files, total, skipped
 }
 
-func mergeTreeRewrite(staged, live string, tokens []*Token) {
+// mergeTreeRewrite copies a staged tree into the live location, rewriting paths
+// inside text files. exDirs/exGlobs are enforced at EVERY depth: an archive
+// written by an older Migrator can contain credential material nested deep in
+// the tree, and a top-level-only filter would happily restore it.
+func mergeTreeRewrite(staged, live string, tokens []*Token, exDirs map[string]bool, exGlobs []string) {
 	fi, err := os.Stat(staged)
 	if err != nil {
 		return
 	}
 	if !fi.IsDir() {
+		if matchGlob(filepath.Base(staged), exGlobs) {
+			return
+		}
 		copyFile(staged, live)
 		if looksLikeText(live) {
 			rewriteFile(live, tokens)
@@ -114,10 +140,19 @@ func mergeTreeRewrite(staged, live string, tokens []*Token) {
 		return
 	}
 	filepath.WalkDir(staged, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
 			return nil
 		}
 		rel, _ := filepath.Rel(staged, p)
+		if d.IsDir() {
+			if skipWalkDir(rel, d.Name(), exDirs, exGlobs) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if matchGlob(d.Name(), exGlobs) {
+			return nil
+		}
 		out := filepath.Join(live, rel)
 		if copyFile(p, out) == nil && looksLikeText(out) {
 			rewriteFile(out, tokens)
@@ -208,7 +243,7 @@ func countTree(src string, exDirs map[string]bool, exGlobs []string) int {
 		}
 		if d.IsDir() {
 			rel, _ := filepath.Rel(src, p)
-			if rel != "." && (exDirs[d.Name()] || matchGlob(d.Name(), exGlobs)) {
+			if skipWalkDir(rel, d.Name(), exDirs, exGlobs) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -233,7 +268,7 @@ func dirSizeExcluding(src string, exDirs map[string]bool, exGlobs []string) int6
 		}
 		if d.IsDir() {
 			rel, _ := filepath.Rel(src, p)
-			if rel != "." && (exDirs[d.Name()] || matchGlob(d.Name(), exGlobs)) {
+			if skipWalkDir(rel, d.Name(), exDirs, exGlobs) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -258,7 +293,7 @@ func zipAddTree(zw *zip.Writer, src, prefix string, exDirs map[string]bool, exGl
 		}
 		rel, _ := filepath.Rel(src, p)
 		if d.IsDir() {
-			if rel != "." && (exDirs[d.Name()] || matchGlob(d.Name(), exGlobs)) {
+			if skipWalkDir(rel, d.Name(), exDirs, exGlobs) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -341,6 +376,85 @@ func anyPrefix(m map[string]bool, pre string) bool {
 		if strings.HasPrefix(k, pre) {
 			return true
 		}
+	}
+	return false
+}
+
+// zipContainsSecret reports whether any entry in the archive contains the given
+// marker -- used by the selftest to prove credential material never ships.
+func zipContainsSecret(path, marker string) bool {
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return false
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if strings.Contains(f.Name, marker) {
+			return true
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		b, _ := io.ReadAll(io.LimitReader(rc, 1<<20))
+		rc.Close()
+		if strings.Contains(string(b), marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// zipWithExtra copies an archive and injects extra entries -- used by the
+// selftest to simulate a package made by an OLDER Migrator that still contained
+// credential material, and prove import refuses to restore it.
+func zipWithExtra(src, dst string, extra map[string]string) error {
+	zr, err := zip.OpenReader(src)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	zw := zip.NewWriter(out)
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		b, _ := io.ReadAll(rc)
+		rc.Close()
+		zipAddFileBytes(zw, f.Name, b)
+	}
+	for name, body := range extra {
+		zipAddFileBytes(zw, name, []byte(body))
+	}
+	return zw.Close()
+}
+
+// zipEntryContains reports whether one named entry of an archive contains a
+// marker -- used by the selftest to assert what a specific file did and did not
+// carry, rather than only scanning the archive as a whole.
+func zipEntryContains(path, entry, marker string) bool {
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return false
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if f.Name != entry {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return false
+		}
+		b, _ := io.ReadAll(io.LimitReader(rc, 4<<20))
+		rc.Close()
+		return strings.Contains(string(b), marker)
 	}
 	return false
 }

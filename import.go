@@ -10,6 +10,12 @@ import (
 
 var coworkMergeSkip = map[string]bool{"ChromeNativeHost": true, "buddy-tokens.json": true, "ant-device-registry.json": true, "ant-did": true, "window-state.json": true, "sentry": true, "fcache": true, "pending-uploads": true, "claude-code-vm": true, "config.json": true, "Local Storage": true, "IndexedDB": true, "Session Storage": true, "Network": true, "Cookies": true, "Cookies-journal": true, "Cache": true, "Code Cache": true, "GPUCache": true, "DawnCache": true, "DawnGraphiteCache": true, "DawnWebGPUCache": true, "ShaderCache": true, "GrShaderCache": true, "blob_storage": true, "Service Worker": true, "Crashpad": true, "vm_bundles": true, ".credentials.json": true, ".audit-key": true, "Trust Tokens": true, "Trust Tokens-journal": true, "Network Persistent State": true}
 
+// skipOnMerge reports whether a staged TOP-LEVEL entry must be left alone so the
+// destination machine keeps its own (login, caches, device identity, secrets).
+// Depth-sensitive material is handled inside mergeTreeRewrite / copyTree, which
+// enforce importSkipDirs/importSkipGlobs at every level of the tree.
+func skipOnMerge(name string) bool { return coworkMergeSkip[name] || isSecretName(name) }
+
 func mergeClaudeJSON(staged, live string, tokens []*Token, cb func(string)) {
 	s := readRaw(staged)
 	for _, t := range tokens {
@@ -95,6 +101,25 @@ func probeLayout(cowork string) []string {
 		warns = append(warns, "No conversations found in Claude's data folder. If you know you have chats, Claude's storage format may have changed -- check for a newer Claude Migrator.")
 	} else if parsed == 0 {
 		warns = append(warns, "Conversations found but none match a known format. Claude's storage may have changed -- check for a newer Claude Migrator before trusting this backup.")
+	}
+	// The space registry is where project names and their connected folders live.
+	// Test for the FILE, not for names inside it: a registry whose spaces have no
+	// display name is still a registry, and a missing file is the real signal.
+	regFound := false
+	filepath.WalkDir(lam, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && d.Name() == "spaces.json" {
+			regFound = true
+		}
+		return nil
+	})
+	if !regFound {
+		warns = append(warns, "No project registry (spaces.json) found. Project names may show as folder names, and projects with no open chat may be missed -- check for a newer Claude Migrator.")
+	}
+	// Artifacts and scheduled tasks live outside the data folder; if that root
+	// cannot be located they would silently not travel.
+	home, _ := os.UserHomeDir()
+	if userFilesRoot(cowork, home) == "" {
+		warns = append(warns, "Claude's user-files folder (artifacts + scheduled task results, normally ~/Claude) was not found, so those will not be included. If you have artifacts or scheduled tasks, check for a newer Claude Migrator.")
 	}
 	return warns
 }
@@ -264,17 +289,13 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 	}
 	ufDest := ""
 	if sc := filepath.Join(core, "claude_user_files"); isDir(sc) {
-		ufSrc := getsrc("user_files")
-		if ufSrc != "" {
-			ufDest = rewritePathString(ufSrc, orderTokens(tokens))
-			if norm(ufDest) == norm(ufSrc) && srcOS != destOS {
-				ufDest = joinDest(joinDest(destHome, "Documents"), "Claude")
-			}
-			if norm(ufDest) != norm(ufSrc) {
-				tokens = append(tokens, newToken("userfiles", ufSrc, srcOS, ufDest))
-			}
-		} else {
-			ufDest = joinDest(joinDest(destHome, "Documents"), "Claude")
+		// Claude's user-files folder is a well-known location that MOVED between
+		// releases (~/Documents/Claude -> ~/Claude). Rewriting the source path
+		// verbatim would drop a legacy machine's artifacts and scheduled tasks
+		// where a current Claude never looks, so the destination decides.
+		ufDest = userFilesDest(destHome, physCowork)
+		if ufSrc := getsrc("user_files"); ufSrc != "" && norm(ufSrc) != norm(ufDest) {
+			tokens = append(tokens, newToken("userfiles", ufSrc, srcOS, ufDest))
 		}
 	}
 	tokens = orderTokens(tokens)
@@ -286,7 +307,7 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 			kept := 0
 			ents, _ := os.ReadDir(sc)
 			for _, e := range ents {
-				if merge && coworkMergeSkip[e.Name()] {
+				if merge && skipOnMerge(e.Name()) {
 					skip = append(skip, e.Name())
 					continue
 				}
@@ -329,26 +350,52 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 		return
 	}
 
+	// claude_desktop_config.json travels, but coworkUserFilesPath inside it points
+	// at a folder on THIS machine. Keep the destination's value across the restore
+	// instead of overwriting it with the old computer's path.
+	liveCfgPath := filepath.Join(physCowork, "claude_desktop_config.json")
+	keepUFP := ""
+	if cfg := readJSON(liveCfgPath); cfg != nil {
+		keepUFP, _ = cfg["coworkUserFilesPath"].(string)
+	}
 	if sc := filepath.Join(core, "cowork"); isDir(sc) {
 		if merge {
 			logln(cb, "  Merging Cowork (keeping login/projects) -> %s", physCowork)
 			os.MkdirAll(physCowork, 0755)
 			ents, _ := os.ReadDir(sc)
 			for _, e := range ents {
-				if coworkMergeSkip[e.Name()] {
+				if skipOnMerge(e.Name()) {
 					continue
 				}
-				mergeTreeRewrite(filepath.Join(sc, e.Name()), filepath.Join(physCowork, e.Name()), tokens)
+				mergeTreeRewrite(filepath.Join(sc, e.Name()), filepath.Join(physCowork, e.Name()), tokens, importSkipDirs(), importSkipGlobs())
 			}
 		} else {
 			backup(physCowork, cb)
-			copyTree(sc, physCowork, map[string]bool{"ChromeNativeHost": true}, []string{"buddy-tokens.json"})
+			copyTree(sc, physCowork, importSkipDirsRoot(), importSkipGlobs())
 			rewriteTree(physCowork, tokens)
+		}
+	}
+	// Point the restored config at the folder the files actually went to. When the
+	// destination's own setting was valid, userFilesDest already returned it and
+	// this is a no-op; when it was stale (unplugged drive, path from an older
+	// machine) or when the config just came from the old computer, this is what
+	// stops Claude looking somewhere nothing was written.
+	want := ufDest
+	if want == "" {
+		want = keepUFP // nothing restored -- at least don't inherit the old machine's path
+	}
+	if want != "" {
+		if cfg := readJSON(liveCfgPath); cfg != nil {
+			if cur, _ := cfg["coworkUserFilesPath"].(string); cur != want {
+				cfg["coworkUserFilesPath"] = want
+				writeJSON(liveCfgPath, cfg)
+				logln(cb, "    user-files location on this machine: %s", want)
+			}
 		}
 	}
 	if sc := filepath.Join(core, "claude_user_files"); isDir(sc) && ufDest != "" {
 		logln(cb, "  Restoring user files (artifacts + scheduled tasks) -> %s", ufDest)
-		mergeTreeRewrite(sc, phys(ufDest, "user_files"), tokens)
+		mergeTreeRewrite(sc, phys(ufDest, "user_files"), tokens, importSkipDirs(), importSkipGlobs())
 	}
 	if cb != nil {
 		cb("@@P@@80")
@@ -357,10 +404,10 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 		if merge {
 			logln(cb, "  Merging Claude Code (keeping credentials) -> %s", physCC)
 			os.MkdirAll(physCC, 0755)
-			mergeTreeRewrite(sc, physCC, tokens)
+			mergeTreeRewrite(sc, physCC, tokens, importSkipDirs(), importSkipGlobs())
 		} else {
 			backup(physCC, cb)
-			copyTree(sc, physCC, map[string]bool{}, []string{})
+			copyTree(sc, physCC, importSkipDirsRoot(), importSkipGlobs())
 			rewriteTree(physCC, tokens)
 		}
 	}

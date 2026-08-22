@@ -116,19 +116,16 @@ func export(cowork, claudeCode, ccjson, mainPath, mainLabel, outDir, name, sourc
 			progTot += countTree(sk["path"], dataExcludeDirs, dataExcludeGlobs)
 		}
 	}
+	ufp := userFilesRoot(cowork, home)
 	for _, src := range vaultFolders {
 		sameMain := mainPath != "" && norm(src) == norm(mainPath)
 		strictIn := mainPath != "" && isSub(src, mainPath) && !sameMain
-		if isDir(src) && !strictIn && !(sameMain && !includeMain) {
+		if isDir(src) && !strictIn && !(sameMain && !includeMain) && !inUserFiles(src, ufp) {
 			progTot += countTree(src, dataExcludeDirs, dataExcludeGlobs)
 		}
 	}
-	ufp := ""
-	if cfg := readJSON(filepath.Join(cowork, "claude_desktop_config.json")); cfg != nil {
-		ufp, _ = cfg["coworkUserFilesPath"].(string)
-	}
 	if isDir(ufp) {
-		progTot += countTree(ufp, dataExcludeDirs, dataExcludeGlobs)
+		progTot += countTree(ufp, userFilesExcludeDirs(), userFilesExcludeGlobs())
 	}
 	defer func() { progCb = nil }()
 	roots := map[string]interface{}{}
@@ -140,9 +137,12 @@ func export(cowork, claudeCode, ccjson, mainPath, mainLabel, outDir, name, sourc
 		roots["cowork"] = map[string]interface{}{"present": false, "source_path": cowork}
 	}
 	if isDir(ufp) {
-		fl, b := zipAddTree(zw, ufp, "01_Claude_Core/claude_user_files", dataExcludeDirs, dataExcludeGlobs)
+		fl, b := zipAddTree(zw, ufp, "01_Claude_Core/claude_user_files", userFilesExcludeDirs(), userFilesExcludeGlobs())
 		roots["user_files"] = map[string]interface{}{"present": true, "source_path": ufp, "files": fl, "bytes": b}
-		logln(cb, "  [Core] User files (artifacts + scheduled tasks): %d files, %.1f MB", fl, float64(b)/1e6)
+		logln(cb, "  [Core] User files (artifacts, scheduled tasks, project folders) from %s: %d files, %.1f MB", ufp, fl, float64(b)/1e6)
+		if fl == 0 {
+			logln(cb, "    WARNING: that folder read as empty. If it is not empty, this backup is missing your artifacts and scheduled tasks -- check the folder's permissions, then export again.")
+		}
 	}
 	if isDir(claudeCode) {
 		fl, _ := zipAddTree(zw, claudeCode, "01_Claude_Core/claude_code", excludeDirs, excludeGlobs)
@@ -151,8 +151,22 @@ func export(cowork, claudeCode, ccjson, mainPath, mainLabel, outDir, name, sourc
 		roots["claude_code"] = map[string]interface{}{"present": false, "source_path": claudeCode}
 	}
 	if isFile(ccjson) {
-		zipAddFile(zw, "01_Claude_Core/claude_code_home/.claude.json", ccjson)
-		roots["claude_code_json"] = map[string]interface{}{"present": true, "source_path": ccjson}
+		scrubbed, dropped, err := scrubClaudeJSON(ccjson)
+		switch {
+		case err != nil:
+			// Unreadable config: it may still contain an API key, so it is left
+			// out rather than shipped blind. Claude Code rebuilds this file.
+			logln(cb, "  WARNING: could not read .claude.json (%v) -- leaving it out of the backup so no"+
+				" credential is copied blind. Your Claude Code project list will rebuild itself.", err)
+			roots["claude_code_json"] = map[string]interface{}{"present": false, "source_path": ccjson, "skipped": "unreadable"}
+		case dropped > 0:
+			zipAddFileBytes(zw, "01_Claude_Core/claude_code_home/.claude.json", scrubbed)
+			logln(cb, "  Left %d sign-in field(s) out of .claude.json -- you sign in again on the new machine.", dropped)
+			roots["claude_code_json"] = map[string]interface{}{"present": true, "source_path": ccjson}
+		default:
+			zipAddFile(zw, "01_Claude_Core/claude_code_home/.claude.json", ccjson)
+			roots["claude_code_json"] = map[string]interface{}{"present": true, "source_path": ccjson}
+		}
 	} else {
 		roots["claude_code_json"] = map[string]interface{}{"present": false, "source_path": ccjson}
 	}
@@ -191,6 +205,13 @@ func export(cowork, claudeCode, ccjson, mainPath, mainLabel, outDir, name, sourc
 			}
 			used[nm] = true
 			ent := map[string]interface{}{"src": src, "name": nm, "inside_main": strictIn || sameMain, "is_main": sameMain, "copied": false}
+			if inUserFiles(src, ufp) {
+				// already captured in the core as part of Claude's user-files
+				// folder -- copying it again would double the archive
+				logln(cb, "    already in the core backup (Claude user files): %s", src)
+				vaultEntries = append(vaultEntries, ent)
+				continue
+			}
 			if strictIn {
 				logln(cb, "    skip (inside main): %s", src)
 			} else if sameMain && !includeMain {
@@ -244,4 +265,39 @@ func export(cowork, claudeCode, ccjson, mainPath, mainLabel, outDir, name, sourc
 	}
 	logln(cb, "EXPORT done -> %s", zipPath)
 	return zipPath
+}
+
+// credentialJSONKeys are top-level keys of ~/.claude.json that hold sign-in
+// material rather than configuration. They are removed on export: the user signs
+// in on the new machine anyway, and a backup zip is a file that gets emailed,
+// synced and uploaded.
+var credentialJSONKeys = []string{"primaryApiKey", "customApiKeyResponses", "oauthAccount", "userID", "accessToken", "refreshToken"}
+
+// scrubClaudeJSON returns the file with those keys removed and how many were
+// dropped. It fails CLOSED: an unparseable file returns an error so the caller
+// leaves it out entirely, rather than shipping a file that may still hold a key.
+func scrubClaudeJSON(path string) ([]byte, int, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, 0, err
+	}
+	dropped := 0
+	for _, k := range credentialJSONKeys {
+		if _, ok := m[k]; ok {
+			delete(m, k)
+			dropped++
+		}
+	}
+	if dropped == 0 {
+		return nil, 0, nil
+	}
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return nil, 0, err
+	}
+	return b, dropped, nil
 }

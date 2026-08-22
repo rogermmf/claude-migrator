@@ -1,12 +1,73 @@
 # Changelog
 
-## 3.30.0
-- **Updated for the July 2026 Claude Desktop "unified Spaces" release** (verified against a live install):
-  - **Real project names**: Claude now stores the space registry on disk (`spaces.json`) -- the Migrator reads it, so scans, reports, and the package inventory finally show your actual project names instead of folder-based labels.
-  - **Scheduled tasks & artifacts now migrate**: Claude keeps them in a user-files folder outside its data dir (`coworkUserFilesPath`, e.g. `~/Documents/Claude`). The Migrator now backs that folder up, restores it, and rewrites the scheduled-task paths so tasks keep running on the new machine.
-  - **Connector list** for the reconnect popup now also reads per-session `remoteMcpServersConfig` (the new home of Cowork connectors).
-  - **New excludes**: `claude-code-vm` (~245 MB VM runtime), `pending-uploads`, `sentry`, `fcache`, `window-state.json`, per-workspace `cowork-*-cache.json`, and the device-identity files `ant-device-registry.json` / `ant-did` (host-locked, credential-like -- must never travel).
-  - Resume mechanism unchanged and re-verified: end-to-end test on a real install imported 5/5 conversations resumable, with space names, scheduled tasks, and connector detection all intact.
+## 3.31.0
+Audited against Claude Desktop's current storage layout (July 2026).
+
+**Security**
+- **Credentials could end up inside a backup, and could be restored from one.**
+  Claude writes live credential material into its data folder for helper
+  processes: `host-creds-*.json` (the resolved inference bearer token / API key
+  plus endpoint) and `ccd-session-secrets/` (Google Cloud ADC / AWS configuration
+  for Code sessions). These were being swept into the export archive. They are now
+  excluded from export **and refused on import at every depth, in both merge and
+  replace mode** -- so an archive written by an older version cannot reintroduce
+  them onto a new machine.
+- **Claude Code's `~/.claude.json` no longer carries sign-in fields** into the
+  archive (`primaryApiKey`, `oauthAccount` and friends are dropped; projects and
+  MCP server config still travel). If the file cannot be parsed it is left out of
+  the backup with a warning rather than shipped blind -- a credential control that
+  fails open is worse than none.
+- **The same fix closed an older hole.** Import previously filtered only the
+  *top level* of a package, so `.audit-key`, `ant-did`, `.credentials.json` and
+  browser pairing files (`ChromeNativeHost/`, `buddy-tokens.json`) nested deeper in
+  the tree were restored anyway -- including onto the "connector isolation"
+  guarantee added in 3.29. Exclusions are now enforced at every level of every
+  restore path (Cowork, Claude Code and user files, merge and replace).
+
+**Fixed**
+- **Artifacts and scheduled tasks were missed on current installs.** Claude moved
+  its user-files folder from `~/Documents/Claude` to `~/Claude`. The Migrator only
+  found it through the `coworkUserFilesPath` setting; it now falls back to
+  `~/Claude`, then `~/Documents/Claude`, and only for the machine's own install
+  (exporting some other Claude folder no longer pulls in the local home's files).
+- **User files now land where the destination will look for them.** The location
+  is decided by the destination machine -- its own `coworkUserFilesPath`, then an
+  existing `~/Claude`, then an existing `~/Documents/Claude` -- instead of
+  translating the source path verbatim. A backup from a legacy machine used to
+  restore into `~/Documents/Claude` on a current machine, where Claude never looks.
+- **The core size shown in the scan was understated**: it never counted the
+  user-files folder, which the core backup includes.
+- **Connected folders inside the user-files root are no longer copied twice.**
+  Claude now defaults new project folders to `~/Claude/Projects`, which the core
+  backup already captures, so ticking "back up connected folders" duplicated them.
+- **Excluded the downloaded `claude-code` runtime** -- an architecture-specific
+  binary the app re-fetches. It bloated the archive and, cross-OS, restored a
+  macOS binary onto Windows or the reverse. Excluded at the top level only, so a
+  *plugin* named `claude-code` still travels.
+
+**Guarded**
+- Plugins (`cowork_plugins/`), Cowork memory (`memory/CLAUDE.md` global
+  instructions and `memory/memory/*.md` notes) and `cowork_account_settings.json`
+  now have explicit export **and** restore assertions, so a future exclusion rule
+  cannot silently drop them.
+- Scan warns when the space registry (`spaces.json`) is missing, when the
+  user-files folder cannot be located, and when it reads as empty -- the failure
+  modes that otherwise produce a quietly incomplete backup.
+- Export screen and README now state that remote (cloud) Cowork sessions follow
+  your Claude account across devices, so what this tool covers is unambiguous.
+
+**Scope note**
+- The credential rules cover *Claude's own sign-in material*. MCP server config
+  (including API keys placed in a server's `env`) and the contents of data folders
+  you choose to back up are archived as they are. The README now says this plainly
+  instead of implying a blanket guarantee.
+
+**Tests**
+- 43 -> 79 checks, including a poisoned-archive test (an archive carrying nested
+  credential material, with a positive control so it cannot pass vacuously),
+  unit tests for the user-files location rules, and restore-side coverage for the
+  plugin/runtime name collision. Each high-severity fix was mutation-tested: the
+  guarding check was confirmed to fail when the fix is reverted.
 
 ## 3.29.3
 - Corrected The Finessed Hub link (finessedhub.com).
