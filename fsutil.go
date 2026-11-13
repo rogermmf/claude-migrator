@@ -36,31 +36,58 @@ func looksLikeText(path string) bool {
 	defer f.Close()
 	buf := make([]byte, 65536)
 	n, _ := f.Read(buf)
-	for _, b := range buf[:n] {
-		if b == 0 {
+	return looksLikeTextBytes(buf[:n])
+}
+
+// looksLikeTextBytes is looksLikeText for bytes already in memory: the same
+// size cap, and no NUL byte in the first 64 KiB.
+func looksLikeTextBytes(b []byte) bool {
+	if len(b) > maxRewriteBytes {
+		return false
+	}
+	head := b
+	if len(head) > 65536 {
+		head = head[:65536]
+	}
+	for _, c := range head {
+		if c == 0 {
 			return false
 		}
 	}
 	return true
 }
 
-// skipWalkDir is the single decision point for every tree walk in the tool.
-//
-// A plain key in exDirs matches a directory name at ANY depth. A key written
-// "/name" matches only at depth 1 of THIS walk, which is how Claude's downloaded
-// "claude-code" runtime is excluded from the data-folder root without also
-// dropping a plugin, or a folder of the user's own, that happens to share the
-// name. Because the rule is carried in the exclusion set rather than in a global,
-// only the callers that walk a whole captured root opt into it -- walks over the
-// user's own folders never see it.
-func skipWalkDir(rel, name string, exDirs map[string]bool, exGlobs []string) bool {
-	if rel == "." || rel == "" {
-		return false
-	}
-	if exDirs[name] || matchGlob(name, exGlobs) {
-		return true
-	}
-	return rel == name && exDirs["/"+name]
+// forEachKept is the single tree walk behind every copy, count and size pass:
+// it calls fn for each file the rules keep. data is non-nil when the bytes to
+// use differ from the file on disk (a scrubbed .claude.json); a .claude.json
+// that cannot be scrubbed is withheld, so every pass sees the same file set.
+func forEachKept(src string, r *Rules, fn func(p, rel string, data []byte)) {
+	filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, _ := filepath.Rel(src, p)
+		if d.IsDir() {
+			if r.SkipDir(rel, d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if r.SkipFile(rel, d.Name()) {
+			return nil
+		}
+		var data []byte
+		if r != nil && r.ScrubClaudeJSON && d.Name() == ".claude.json" {
+			b, _, err := scrubClaudeJSON(p)
+			if err != nil {
+				r.warn("    WARNING: left out %s -- it does not parse, so its sign-in fields cannot be removed (%v)", filepath.ToSlash(rel), err)
+				return nil
+			}
+			data = b
+		}
+		fn(p, rel, data)
+		return nil
+	})
 }
 
 func matchGlob(name string, globs []string) bool {
@@ -88,80 +115,113 @@ func copyFile(s, d string) error {
 	return err
 }
 
-func copyTree(src, dst string, exDirs map[string]bool, exGlobs []string) (int, int64, int) {
-	files, skipped := 0, 0
+func copyTree(src, dst string, r *Rules) (int, int64, int) {
+	files, failed := 0, 0
 	var total int64
-	filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, _ := filepath.Rel(src, p)
-		if d.IsDir() {
-			if skipWalkDir(rel, d.Name(), exDirs, exGlobs) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if matchGlob(d.Name(), exGlobs) {
-			skipped++
-			return nil
-		}
+	forEachKept(src, r, func(p, rel string, data []byte) {
 		out := filepath.Join(dst, rel)
-		if err := copyFile(p, out); err != nil {
-			skipped++
-			return nil
+		var err error
+		if data != nil {
+			err = writeFileBytes(out, data)
+		} else {
+			err = copyFile(p, out)
+		}
+		if err != nil {
+			failed++
+			return
 		}
 		files++
-		if fi, e := os.Stat(p); e == nil {
+		if data != nil {
+			total += int64(len(data))
+		} else if fi, e := os.Stat(p); e == nil {
 			total += fi.Size()
 		}
-		return nil
 	})
-	return files, total, skipped
+	return files, total, failed
+}
+
+func writeFileBytes(d string, b []byte) error {
+	os.MkdirAll(filepath.Dir(d), 0755)
+	return os.WriteFile(d, b, 0644)
+}
+
+// incomingBytes returns the exact bytes an import will write for one staged
+// file: the scrubbed bytes when given, path-rewritten when the file is text.
+// It returns nil (and no error) for a file too big or too binary to rewrite --
+// those are copied verbatim, so the staged file on disk IS the incoming bytes.
+func incomingBytes(p string, data []byte, tokens []*Token) ([]byte, error) {
+	b := data
+	if b == nil {
+		fi, err := os.Stat(p)
+		if err != nil {
+			return nil, err
+		}
+		if fi.Size() > maxRewriteBytes {
+			return nil, nil
+		}
+		if b, err = os.ReadFile(p); err != nil {
+			return nil, err
+		}
+	}
+	if !looksLikeTextBytes(b) {
+		if data != nil {
+			return b, nil
+		}
+		return nil, nil
+	}
+	out, _ := rewriteBytes(b, isJSONName(p), tokens)
+	return out, nil
 }
 
 // mergeTreeRewrite copies a staged tree into the live location, rewriting paths
-// inside text files. exDirs/exGlobs are enforced at EVERY depth: an archive
-// written by an older Migrator can contain credential material nested deep in
-// the tree, and a top-level-only filter would happily restore it.
-func mergeTreeRewrite(staged, live string, tokens []*Token, exDirs map[string]bool, exGlobs []string) {
+// inside text files. The rules are enforced at EVERY depth: an archive written
+// by an older Migrator can contain credential material nested deep in the tree,
+// and a top-level-only filter would happily restore it. The walk always starts
+// at the root it is given, so depth-1 rules mean "directly under that root".
+func mergeTreeRewrite(staged, live string, tokens []*Token, r *Rules) {
 	fi, err := os.Stat(staged)
 	if err != nil {
 		return
 	}
 	if !fi.IsDir() {
-		if matchGlob(filepath.Base(staged), exGlobs) {
+		name := filepath.Base(staged)
+		if r.SkipFile(name, name) {
 			return
 		}
-		copyFile(staged, live)
-		if looksLikeText(live) {
-			rewriteFile(live, tokens)
+		if b, err := incomingBytes(staged, nil, tokens); err == nil && b != nil {
+			writeFileBytes(live, b)
+		} else if err == nil {
+			copyFile(staged, live)
 		}
 		return
 	}
-	filepath.WalkDir(staged, func(p string, d os.DirEntry, err error) error {
+	forEachMergeWrite(staged, live, r, func(p, out string, data []byte) {
+		b, err := incomingBytes(p, data, tokens)
 		if err != nil {
-			return nil
+			return
 		}
-		rel, _ := filepath.Rel(staged, p)
-		if d.IsDir() {
-			if skipWalkDir(rel, d.Name(), exDirs, exGlobs) {
-				return filepath.SkipDir
-			}
-			return nil
+		if b != nil {
+			writeFileBytes(out, b)
+		} else {
+			copyFile(p, out)
 		}
-		if matchGlob(d.Name(), exGlobs) {
-			return nil
-		}
-		out := filepath.Join(live, rel)
-		if copyFile(p, out) == nil && looksLikeText(out) {
-			rewriteFile(out, tokens)
-		}
-		return nil
 	})
 }
 
-func nowStamp() string { return time.Now().Format("20060102-150405") }
+// forEachMergeWrite enumerates exactly the (staged file -> live file) writes a
+// merge of staged into live performs. mergeTreeRewrite and the pre-restore
+// safety copy both use it, so the safety copy covers every file merge touches.
+func forEachMergeWrite(staged, live string, r *Rules, fn func(p, out string, data []byte)) {
+	forEachKept(staged, r, func(p, rel string, data []byte) {
+		fn(p, filepath.Join(live, rel), data)
+	})
+}
+
+// nowStamp is a variable so the selftest can pin it and stage a collision.
+var nowStamp = func() string { return time.Now().Format("20060102-150405") }
+
+// fsRename is os.Rename, as a variable so the selftest can make a rename fail.
+var fsRename = os.Rename
 
 // backupName is the user-facing zip name: ClaudeBackup_YY-MM-DD_HH-MM-SS
 func backupName() string { return "ClaudeBackup_" + time.Now().Format("06-01-02_15-04-05") }
@@ -203,12 +263,23 @@ func osName() string { return runtime.GOOS }
 
 func readRaw(p string) string { b, _ := os.ReadFile(p); return string(b) }
 
-func backup(p string, cb func(string)) {
-	if exists(p) {
-		b := strings.TrimRight(p, "/\\") + "__backup__" + nowStamp()
-		os.Rename(p, b)
-		logln(cb, "  backup: %s -> %s", p, b)
+// backup moves a live root out of the way before a replace-mode restore. It
+// returns the new location ("" when there was nothing to move) and an error
+// when the move failed -- the caller must then abort rather than restore over
+// the live data.
+func backup(p string, cb func(string)) (string, error) {
+	if !exists(p) {
+		return "", nil
 	}
+	b := strings.TrimRight(p, "/\\") + "__backup__" + nowStamp()
+	if exists(b) {
+		return "", fmt.Errorf("backup location %s already exists", b)
+	}
+	if err := fsRename(p, b); err != nil {
+		return "", err
+	}
+	logln(cb, "  backup: %s -> %s", p, b)
+	return b, nil
 }
 
 func zipAddFileBytes(zw *zip.Writer, name string, data []byte) error {
@@ -232,89 +303,57 @@ var progN, progTot, progPct int
 
 var progCb func(string)
 
-func countTree(src string, exDirs map[string]bool, exGlobs []string) int {
+func countTree(src string, r *Rules) int {
 	if !isDir(src) {
 		return 0
 	}
 	n := 0
-	filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			rel, _ := filepath.Rel(src, p)
-			if skipWalkDir(rel, d.Name(), exDirs, exGlobs) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if matchGlob(d.Name(), exGlobs) {
-			return nil
-		}
-		n++
-		return nil
-	})
+	forEachKept(src, r, func(p, rel string, data []byte) { n++ })
 	return n
 }
 
-func dirSizeExcluding(src string, exDirs map[string]bool, exGlobs []string) int64 {
+func dirSizeExcluding(src string, r *Rules) int64 {
 	if !isDir(src) {
 		return 0
 	}
 	var t int64
-	filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			rel, _ := filepath.Rel(src, p)
-			if skipWalkDir(rel, d.Name(), exDirs, exGlobs) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if matchGlob(d.Name(), exGlobs) {
-			return nil
-		}
-		if fi, e := os.Stat(p); e == nil {
+	forEachKept(src, r, func(p, rel string, data []byte) {
+		if data != nil {
+			t += int64(len(data))
+		} else if fi, e := os.Stat(p); e == nil {
 			t += fi.Size()
 		}
-		return nil
 	})
 	return t
 }
 
-func zipAddTree(zw *zip.Writer, src, prefix string, exDirs map[string]bool, exGlobs []string) (int, int64) {
+func zipAddTree(zw *zip.Writer, src, prefix string, r *Rules) (int, int64) {
 	files := 0
 	var total int64
-	filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+	forEachKept(src, r, func(p, rel string, data []byte) {
+		name := prefix + "/" + filepath.ToSlash(rel)
+		var err error
+		if data != nil {
+			err = zipAddFileBytes(zw, name, data)
+		} else {
+			err = zipAddFile(zw, name, p)
+		}
 		if err != nil {
-			return nil
+			return
 		}
-		rel, _ := filepath.Rel(src, p)
-		if d.IsDir() {
-			if skipWalkDir(rel, d.Name(), exDirs, exGlobs) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if matchGlob(d.Name(), exGlobs) {
-			return nil
-		}
-		if zipAddFile(zw, prefix+"/"+filepath.ToSlash(rel), p) == nil {
-			files++
-			if progCb != nil && progTot > 0 {
-				progN++
-				if pc := progN * 95 / progTot; pc != progPct {
-					progPct = pc
-					progCb(fmt.Sprintf("@@P@@%d", pc))
-				}
-			}
-			if fi, e := os.Stat(p); e == nil {
-				total += fi.Size()
+		files++
+		if progCb != nil && progTot > 0 {
+			progN++
+			if pc := progN * 95 / progTot; pc != progPct {
+				progPct = pc
+				progCb(fmt.Sprintf("@@P@@%d", pc))
 			}
 		}
-		return nil
+		if data != nil {
+			total += int64(len(data))
+		} else if fi, e := os.Stat(p); e == nil {
+			total += fi.Size()
+		}
 	})
 	return files, total
 }

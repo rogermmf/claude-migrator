@@ -327,6 +327,8 @@ func selftest() int {
 	importPkg(pkg, "", "windows", "C:\\Users\\Bob", rto3, "", false, false, nil)
 	check("replace mode writes cowork", isFile(filepath.Join(rto3, "cowork", "claude_desktop_config.json")))
 
+	selftestV332(check)
+
 	if fails == 0 {
 		fmt.Println("\nALL PASSED: 0 failed")
 	} else {

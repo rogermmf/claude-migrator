@@ -169,9 +169,9 @@ func runUI() {
 		// the user-files folder (artifacts, scheduled tasks, project folders) is
 		// part of the core backup, so the size shown for "just Claude core" has
 		// to include it -- otherwise the number quietly understates the archive
-		soul := dirSizeExcluding(cowork, excludeDirs, excludeGlobs) + dirSizeExcluding(cc, excludeDirs, excludeGlobs)
+		soul := dirSizeExcluding(cowork, exportRules(rootDesktop)) + dirSizeExcluding(cc, exportRules(rootCode))
 		if uf := userFilesRoot(cowork, home); uf != "" {
-			soul += dirSizeExcluding(uf, userFilesExcludeDirs(), userFilesExcludeGlobs())
+			soul += dirSizeExcluding(uf, userFilesRules())
 		}
 		writeJSONHTTP(w, map[string]interface{}{"projects": projects, "soulBytes": soul, "warnings": probeLayout(cowork)})
 	})
@@ -242,7 +242,8 @@ func runUI() {
 			cb("Please pick the package folder.")
 			return
 		}
-		importPkg(b.PkgDir, "", osn, home, "", b.VaultBase, b.Merge, b.DryRun, cb)
+		// a failed import has already streamed its "ERROR ..." line; nothing else to send
+		_ = importPkg(b.PkgDir, "", osn, home, "", b.VaultBase, b.Merge, b.DryRun, cb)
 	})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

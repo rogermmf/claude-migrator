@@ -2,30 +2,59 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-var coworkMergeSkip = map[string]bool{"ChromeNativeHost": true, "buddy-tokens.json": true, "ant-device-registry.json": true, "ant-did": true, "window-state.json": true, "sentry": true, "fcache": true, "pending-uploads": true, "claude-code-vm": true, "config.json": true, "Local Storage": true, "IndexedDB": true, "Session Storage": true, "Network": true, "Cookies": true, "Cookies-journal": true, "Cache": true, "Code Cache": true, "GPUCache": true, "DawnCache": true, "DawnGraphiteCache": true, "DawnWebGPUCache": true, "ShaderCache": true, "GrShaderCache": true, "blob_storage": true, "Service Worker": true, "Crashpad": true, "vm_bundles": true, ".credentials.json": true, ".audit-key": true, "Trust Tokens": true, "Trust Tokens-journal": true, "Network Persistent State": true}
+// skipOnMerge reports whether a staged TOP-LEVEL entry of the Claude Desktop
+// data folder is left alone by a merge import, so the destination machine
+// keeps its own (login, caches, device identity, secrets). The merge itself
+// walks the whole root with importRules(rootDesktop, true), which applies the
+// same decision at depth 1 and the always-refused lists at every depth.
+func skipOnMerge(name string) bool {
+	r := importRules(rootDesktop, true)
+	return r.SkipDir(name, name) || r.SkipFile(name, name)
+}
 
-// skipOnMerge reports whether a staged TOP-LEVEL entry must be left alone so the
-// destination machine keeps its own (login, caches, device identity, secrets).
-// Depth-sensitive material is handled inside mergeTreeRewrite / copyTree, which
-// enforce importSkipDirs/importSkipGlobs at every level of the tree.
-func skipOnMerge(name string) bool { return coworkMergeSkip[name] || isSecretName(name) }
-
-func mergeClaudeJSON(staged, live string, tokens []*Token, cb func(string)) {
-	s := readRaw(staged)
+// mergedClaudeJSON computes what a merge import writes to the live
+// ~/.claude.json: the live file, with the archive's "projects" and
+// "mcpServers" entries laid over it -- so the local account always stays.
+// ok is false when nothing may be written:
+//   - the live file exists but does not parse (Claude Code may be mid-write;
+//     rebuilding it from {} would drop the sign-in and every other setting);
+//   - the staged file does not parse.
+//
+// A missing live file is fine: it is created.
+func mergedClaudeJSON(staged, live string, tokens []*Token) (out []byte, why string, ok bool) {
+	raw, err := os.ReadFile(staged)
+	if err != nil {
+		return nil, fmt.Sprintf("cannot read the backup's .claude.json (%v)", err), false
+	}
+	s := string(raw)
 	for _, t := range tokens {
 		s = t.sub(s, true)
 	}
 	var sm map[string]interface{}
-	json.Unmarshal([]byte(s), &sm)
-	base := readJSON(live)
-	if base == nil {
-		base = map[string]interface{}{}
+	if err := json.Unmarshal([]byte(s), &sm); err != nil {
+		return nil, fmt.Sprintf("the backup's .claude.json does not parse (%v)", err), false
+	}
+	base := map[string]interface{}{}
+	if lb, err := os.ReadFile(live); err == nil {
+		var lm map[string]interface{}
+		if err := json.Unmarshal(lb, &lm); err != nil {
+			return nil, fmt.Sprintf("this machine's .claude.json does not parse (%v) -- Claude Code may be writing it right now", err), false
+		}
+		if lm != nil {
+			base = lm
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Sprintf("cannot read this machine's .claude.json (%v)", err), false
 	}
 	for _, k := range []string{"projects", "mcpServers"} {
 		if sv, ok := sm[k].(map[string]interface{}); ok {
@@ -39,7 +68,27 @@ func mergeClaudeJSON(staged, live string, tokens []*Token, cb func(string)) {
 			base[k] = bv
 		}
 	}
-	writeJSON(live, base)
+	b, err := json.MarshalIndent(base, "", "  ")
+	if err != nil {
+		return nil, err.Error(), false
+	}
+	return b, "", true
+}
+
+func mergeClaudeJSON(staged, live string, tokens []*Token, cb func(string)) {
+	b, why, ok := mergedClaudeJSON(staged, live, tokens)
+	if !ok {
+		logln(cb, "    WARNING: .claude.json left exactly as it was: %s. Your Claude Code project list and MCP servers were not merged; run Import again once Claude Code is closed.", why)
+		return
+	}
+	if cur, err := os.ReadFile(live); err == nil && bytes.Equal(cur, b) {
+		logln(cb, "    .claude.json already up to date (kept local account)")
+		return
+	}
+	if err := writeFileBytes(live, b); err != nil {
+		logln(cb, "    WARNING: could not write .claude.json: %v", err)
+		return
+	}
 	logln(cb, "    merged .claude.json (kept local account)")
 }
 
@@ -176,12 +225,15 @@ func verifyImport(coworkPhys string, cb func(string)) {
 	}
 }
 
-func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string, merge, dryRun bool, cb func(string)) {
+// importPkg restores a package. It returns nil on success (a dry run included)
+// and an error when the import stopped; every error is also logged as an
+// "ERROR" line, and an import that stopped never logs "IMPORT complete".
+func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string, merge, dryRun bool, cb func(string)) error {
 	if isFile(pkgDir) && strings.HasSuffix(strings.ToLower(pkgDir), ".zip") {
 		tmp, err := os.MkdirTemp("", "cmimp")
 		if err != nil {
 			logln(cb, "ERROR temp: %v", err)
-			return
+			return err
 		}
 		defer os.RemoveAll(tmp)
 		logln(cb, "Extracting %s ...", pkgDir)
@@ -198,7 +250,7 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 		defer func() { progCb = nil }()
 		if err := unzip(pkgDir, tmp); err != nil {
 			logln(cb, "ERROR unzip: %v", err)
-			return
+			return err
 		}
 		pkgDir = tmp
 		if cb != nil {
@@ -216,7 +268,7 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 	manifest := readJSON(filepath.Join(core, "manifest.json"))
 	if manifest == nil {
 		logln(cb, "ERROR: no manifest in package")
-		return
+		return errors.New("no manifest in package")
 	}
 	srcOS, _ := manifest["source_os"].(string)
 	srcHome, _ := manifest["source_home"].(string)
@@ -311,7 +363,7 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 					skip = append(skip, e.Name())
 					continue
 				}
-				kept += countTree(filepath.Join(sc, e.Name()), map[string]bool{}, []string{})
+				kept += countTree(filepath.Join(sc, e.Name()), noRules())
 			}
 			logln(cb, "  Would restore Cowork: %d file(s) -> %s", kept, physCowork)
 			if merge && len(skip) > 0 {
@@ -327,7 +379,7 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 			logln(cb, "  Conversations in package: %d (transcript folders will be renamed to match this machine)", conv)
 		}
 		if sc := filepath.Join(core, "claude_code"); isDir(sc) {
-			logln(cb, "  Would restore Claude Code (CLI): %d file(s) -> %s", countTree(sc, map[string]bool{}, []string{}), physCC)
+			logln(cb, "  Would restore Claude Code (CLI): %d file(s) -> %s", countTree(sc, noRules()), physCC)
 		}
 		if isFile(filepath.Join(core, "claude_code_home", ".claude.json")) {
 			logln(cb, "  Would deep-merge .claude.json (keeps this machine's login) -> %s", physCCJ)
@@ -340,14 +392,14 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 			logln(cb, "  Would place data folder %s -> %s%s", pl.name, pl.dest, st)
 		}
 		if sc := filepath.Join(core, "claude_user_files"); isDir(sc) {
-			logln(cb, "  Would restore user files (artifacts + scheduled tasks): %d file(s) -> %s", countTree(sc, map[string]bool{}, []string{}), ufDest)
+			logln(cb, "  Would restore user files (artifacts + scheduled tasks): %d file(s) -> %s", countTree(sc, noRules()), ufDest)
 		}
 		if cb != nil {
 			cb("@@P@@100")
 		}
 		announceConnectors(core, cb)
 		logln(cb, "PREVIEW complete. Nothing was changed. Click \"Bring everything in\" to apply.")
-		return
+		return nil
 	}
 
 	// claude_desktop_config.json travels, but coworkUserFilesPath inside it points
@@ -358,31 +410,132 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 	if cfg := readJSON(liveCfgPath); cfg != nil {
 		keepUFP, _ = cfg["coworkUserFilesPath"].(string)
 	}
-	if sc := filepath.Join(core, "cowork"); isDir(sc) {
-		if merge {
-			logln(cb, "  Merging Cowork (keeping login/projects) -> %s", physCowork)
-			os.MkdirAll(physCowork, 0755)
-			ents, _ := os.ReadDir(sc)
-			for _, e := range ents {
-				if skipOnMerge(e.Name()) {
-					continue
-				}
-				mergeTreeRewrite(filepath.Join(sc, e.Name()), filepath.Join(physCowork, e.Name()), tokens, importSkipDirs(), importSkipGlobs())
-			}
-		} else {
-			backup(physCowork, cb)
-			copyTree(sc, physCowork, importSkipDirsRoot(), importSkipGlobs())
-			rewriteTree(physCowork, tokens)
-		}
-	}
-	// Point the restored config at the folder the files actually went to. When the
-	// destination's own setting was valid, userFilesDest already returned it and
-	// this is a no-op; when it was stale (unplugged drive, path from an older
+	// The config is pointed at the folder the user files actually went to. When
+	// the destination's own setting was valid, userFilesDest already returned it
+	// and this is a no-op; when it was stale (unplugged drive, path from an older
 	// machine) or when the config just came from the old computer, this is what
 	// stops Claude looking somewhere nothing was written.
 	want := ufDest
 	if want == "" {
 		want = keepUFP // nothing restored -- at least don't inherit the old machine's path
+	}
+	scCowork := filepath.Join(core, "cowork")
+	scCC := filepath.Join(core, "claude_code")
+	scUF := filepath.Join(core, "claude_user_files")
+	scCCJ := filepath.Join(core, "claude_code_home", ".claude.json")
+	logw := func(r *Rules) *Rules {
+		r.Warn = func(m string) { logln(cb, "%s", m) }
+		return r
+	}
+
+	// ---- pre-flight: nothing on this machine changes until all of it succeeds ----
+	pf := &preflight{tokens: tokens}
+	if isDir(scCowork) && merge {
+		pf.planMerge(scCowork, physCowork, "cowork", importRules(rootDesktop, true))
+	}
+	if isDir(scUF) && ufDest != "" {
+		pf.planMerge(scUF, phys(ufDest, "user_files"), "user_files", userFilesRules())
+	}
+	if isDir(scCC) && merge {
+		pf.planMerge(scCC, physCC, "claude_code", importRules(rootCode, true))
+	}
+	coworkReplaced := isDir(scCowork) && !merge
+	if !coworkReplaced && want != "" {
+		if cfg := readJSON(liveCfgPath); cfg != nil {
+			if cur, _ := cfg["coworkUserFilesPath"].(string); cur != want {
+				pf.add(liveCfgPath, "cowork", "claude_desktop_config.json")
+			}
+		}
+	}
+	restoreCCJ := isFile(scCCJ)
+	var ccjBytes []byte
+	if restoreCCJ && merge && isFile(physCCJ) {
+		if b, _, ok := mergedClaudeJSON(scCCJ, physCCJ, tokens); ok {
+			if cur, err := os.ReadFile(physCCJ); err != nil || !bytes.Equal(cur, b) {
+				pf.add(physCCJ, "claude_code_home", ".claude.json")
+			}
+		}
+	}
+	if restoreCCJ && !merge {
+		b, _, err := scrubClaudeJSON(scCCJ)
+		if err != nil {
+			// fail closed: never move the live file away for a copy we cannot scrub
+			logln(cb, "  WARNING: the backup's .claude.json does not parse (%v) -- this machine's .claude.json is left as it is.", err)
+			restoreCCJ = false
+		} else {
+			ccjBytes = b
+		}
+	}
+	// replace mode moves whole live roots aside; that move IS their safety copy
+	moves := []string{}
+	if coworkReplaced {
+		moves = append(moves, physCowork)
+	}
+	if isDir(scCC) && !merge {
+		moves = append(moves, physCC)
+	}
+	if restoreCCJ && !merge {
+		moves = append(moves, physCCJ)
+	}
+	vs := filepath.Join(pkgDir, EXTRA, VAULTSUB)
+	if isDir(vs) {
+		for _, pl := range placements {
+			if !pl.isMain && isDir(filepath.Join(vs, pl.name)) {
+				moves = append(moves, phys(pl.dest, filepath.Join("vault", pl.name)))
+			}
+		}
+	}
+	if pf.err != nil {
+		logln(cb, "ERROR: could not check what this import would overwrite (%v). Nothing was restored -- this machine is unchanged.", pf.err)
+		return pf.err
+	}
+	if len(pf.copies) > 0 {
+		base := destHome
+		if restoreTo != "" {
+			base = restoreTo
+		}
+		dir, n, err := makeSafetyCopies(base, pf.copies)
+		if err != nil {
+			logln(cb, "ERROR: could not make the pre-restore safety copy (%v). Nothing was restored -- this machine is unchanged.", err)
+			return err
+		}
+		logln(cb, "  Safety copy: %d file(s) this import replaces were copied first to %s", n, dir)
+	} else {
+		logln(cb, "  Safety copy: not needed -- nothing on this machine is replaced with different content.")
+	}
+	moved := map[string]string{}
+	var movedOrder []string
+	for _, p := range moves {
+		to, err := backup(p, cb)
+		if err != nil {
+			// put back whatever this loop already moved, so the machine is unchanged
+			for i := len(movedOrder) - 1; i >= 0; i-- {
+				orig := movedOrder[i]
+				if rerr := fsRename(moved[orig], orig); rerr != nil {
+					logln(cb, "  WARNING: could not move %s back to %s (%v) -- move it back by hand.", moved[orig], orig, rerr)
+				} else {
+					logln(cb, "  put back: %s", orig)
+				}
+			}
+			logln(cb, "ERROR: could not move %s aside before replacing it (%v). Nothing was restored.", p, err)
+			return err
+		}
+		if to != "" {
+			moved[p] = to
+			movedOrder = append(movedOrder, p)
+		}
+	}
+
+	// ---- restore ----
+	if isDir(scCowork) {
+		if merge {
+			logln(cb, "  Merging Cowork (keeping login/projects) -> %s", physCowork)
+			os.MkdirAll(physCowork, 0755)
+			mergeTreeRewrite(scCowork, physCowork, tokens, logw(importRules(rootDesktop, true)))
+		} else {
+			copyTree(scCowork, physCowork, logw(importRules(rootDesktop, false)))
+			rewriteTree(physCowork, tokens)
+		}
 	}
 	if want != "" {
 		if cfg := readJSON(liveCfgPath); cfg != nil {
@@ -393,21 +546,20 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 			}
 		}
 	}
-	if sc := filepath.Join(core, "claude_user_files"); isDir(sc) && ufDest != "" {
+	if isDir(scUF) && ufDest != "" {
 		logln(cb, "  Restoring user files (artifacts + scheduled tasks) -> %s", ufDest)
-		mergeTreeRewrite(sc, phys(ufDest, "user_files"), tokens, importSkipDirs(), importSkipGlobs())
+		mergeTreeRewrite(scUF, phys(ufDest, "user_files"), tokens, logw(userFilesRules()))
 	}
 	if cb != nil {
 		cb("@@P@@80")
 	}
-	if sc := filepath.Join(core, "claude_code"); isDir(sc) {
+	if isDir(scCC) {
 		if merge {
 			logln(cb, "  Merging Claude Code (keeping credentials) -> %s", physCC)
 			os.MkdirAll(physCC, 0755)
-			mergeTreeRewrite(sc, physCC, tokens, importSkipDirs(), importSkipGlobs())
+			mergeTreeRewrite(scCC, physCC, tokens, logw(importRules(rootCode, true)))
 		} else {
-			backup(physCC, cb)
-			copyTree(sc, physCC, importSkipDirsRoot(), importSkipGlobs())
+			copyTree(scCC, physCC, logw(importRules(rootCode, false)))
 			rewriteTree(physCC, tokens)
 		}
 	}
@@ -416,16 +568,17 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 	if cb != nil {
 		cb("@@P@@90")
 	}
-	if sj := filepath.Join(core, "claude_code_home", ".claude.json"); isFile(sj) {
+	if restoreCCJ {
 		if merge {
-			mergeClaudeJSON(sj, physCCJ, tokens, cb)
+			mergeClaudeJSON(scCCJ, physCCJ, tokens, cb)
 		} else {
-			backup(physCCJ, cb)
-			copyFile(sj, physCCJ)
+			// the archive's copy, with the sign-in fields an older Migrator kept
+			// removed again -- this machine signs in for itself
+			writeFileBytes(physCCJ, ccjBytes)
 			rewriteFile(physCCJ, tokens)
 		}
 	}
-	if vs := filepath.Join(pkgDir, EXTRA, VAULTSUB); isDir(vs) && len(placements) > 0 {
+	if isDir(vs) && len(placements) > 0 {
 		logln(cb, "  Pulling data folders...")
 		for _, pl := range placements {
 			st := filepath.Join(vs, pl.name)
@@ -439,11 +592,10 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 					continue
 				}
 				os.MkdirAll(filepath.Dir(tgt), 0755)
-				copyTree(st, tgt, map[string]bool{}, []string{})
+				copyTree(st, tgt, noRules())
 			} else {
-				tgt := phys(pl.dest, filepath.Join("vault", pl.name))
-				backup(tgt, cb)
-				copyTree(st, tgt, map[string]bool{}, []string{})
+				// the existing folder, if any, was moved aside in the pre-flight
+				copyTree(st, phys(pl.dest, filepath.Join("vault", pl.name)), noRules())
 			}
 		}
 	}
@@ -454,4 +606,178 @@ func importPkg(pkgDir, mainDest, destOS, destHome, restoreTo, vaultBaseIn string
 		cb("@@P@@100")
 	}
 	logln(cb, "IMPORT complete. Relaunch Claude, sign in again, reinstall plugins.")
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Pre-restore safety copy
+// ---------------------------------------------------------------------------
+
+type plannedCopy struct{ live, label, rel string }
+
+// preflight collects every LIVE file a non-dry import is about to overwrite
+// with different content. Planning walks the archive with the very same rules
+// and enumeration the restore uses (forEachMergeWrite), so it cannot miss a
+// file the restore writes, and compares against the exact bytes the restore
+// will write (scrubbed, path-rewritten).
+type preflight struct {
+	tokens []*Token
+	copies []plannedCopy
+	seen   map[string]bool
+	err    error
+}
+
+func (pf *preflight) add(live, label, rel string) {
+	if pf.seen == nil {
+		pf.seen = map[string]bool{}
+	}
+	if pf.seen[live] {
+		return
+	}
+	pf.seen[live] = true
+	pf.copies = append(pf.copies, plannedCopy{live, label, rel})
+}
+
+func (pf *preflight) planMerge(staged, live, label string, r *Rules) {
+	forEachMergeWrite(staged, live, r, func(p, out string, data []byte) {
+		if pf.err != nil {
+			return
+		}
+		d, err := overwritesWithDifferent(p, out, data, pf.tokens)
+		if err != nil {
+			pf.err = fmt.Errorf("%s: %v", out, err)
+			return
+		}
+		if d {
+			rel, _ := filepath.Rel(live, out)
+			pf.add(out, label, rel)
+		}
+	})
+}
+
+// overwritesWithDifferent reports whether writing staged file p (or data) over
+// live would change live: false when live does not exist or is a directory
+// (nothing to lose), or when its bytes equal the incoming bytes (size first,
+// then content). An error means the comparison itself failed -- the caller
+// treats that as "cannot guarantee a safety copy" and aborts.
+func overwritesWithDifferent(p, live string, data []byte, tokens []*Token) (bool, error) {
+	li, err := os.Stat(live)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if li.IsDir() {
+		return false, nil
+	}
+	inc, err := incomingBytes(p, data, tokens)
+	if err != nil {
+		return false, err
+	}
+	if inc != nil {
+		if li.Size() != int64(len(inc)) {
+			return true, nil
+		}
+		cur, err := os.ReadFile(live)
+		if err != nil {
+			return false, err
+		}
+		return !bytes.Equal(cur, inc), nil
+	}
+	// copied verbatim (too large / binary): compare the files themselves
+	si, err := os.Stat(p)
+	if err != nil {
+		return false, err
+	}
+	if si.Size() != li.Size() {
+		return true, nil
+	}
+	same, err := sameFileBytes(p, live)
+	return !same, err
+}
+
+func sameFileBytes(a, b string) (bool, error) {
+	fa, err := os.Open(a)
+	if err != nil {
+		return false, err
+	}
+	defer fa.Close()
+	fb, err := os.Open(b)
+	if err != nil {
+		return false, err
+	}
+	defer fb.Close()
+	ba, bb := make([]byte, 1<<16), make([]byte, 1<<16)
+	for {
+		na, ea := io.ReadFull(fa, ba)
+		nb, eb := io.ReadFull(fb, bb)
+		if na != nb || !bytes.Equal(ba[:na], bb[:nb]) {
+			return false, nil
+		}
+		aEnd := ea == io.EOF || ea == io.ErrUnexpectedEOF
+		bEnd := eb == io.EOF || eb == io.ErrUnexpectedEOF
+		if ea != nil && !aEnd {
+			return false, ea
+		}
+		if eb != nil && !bEnd {
+			return false, eb
+		}
+		if aEnd || bEnd {
+			return aEnd && bEnd, nil
+		}
+	}
+}
+
+// makeSafetyCopies copies every planned live file to
+// <base>/ClaudeMigratorPreRestore_<stamp>/<root-label>/<relative path>
+// (directories 0700, files 0600). Any failure -- the folder cannot be created,
+// a read error, a short write -- is returned, and the caller aborts the import
+// before changing anything.
+func makeSafetyCopies(base string, copies []plannedCopy) (string, int, error) {
+	dir := filepath.Join(base, "ClaudeMigratorPreRestore_"+nowStamp())
+	for i := 2; exists(dir); i++ {
+		dir = filepath.Join(base, fmt.Sprintf("ClaudeMigratorPreRestore_%s_%d", nowStamp(), i))
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return dir, 0, err
+	}
+	n := 0
+	for _, c := range copies {
+		dst := filepath.Join(dir, c.label, c.rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+			return dir, n, err
+		}
+		if err := copyExact(c.live, dst); err != nil {
+			return dir, n, fmt.Errorf("%s: %v", c.live, err)
+		}
+		n++
+	}
+	return dir, n, nil
+}
+
+// copyExact copies src to a NEW file dst (mode 0600) and fails on any read
+// error, short write or close error.
+func copyExact(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	fi, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(out, in)
+	if err == nil && n != fi.Size() {
+		err = io.ErrShortWrite
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }

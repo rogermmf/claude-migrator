@@ -12,16 +12,26 @@ var sepRe = regexp.MustCompile("[\\\\/]+")
 
 var winRootRe = regexp.MustCompile("^[A-Za-z]:")
 
-var restText = "(?P<rest>(?:\\\\\\\\|[\\\\/]|[^\\s\"'`,;<>|?*\\r\\n])*)"
+// The rest of a matched path. It must START with a separator: a token matches
+// a whole path segment or nothing (see Token.sub for the end-of-path case).
+var restText = "(?P<rest>(?:(?:\\\\\\\\|[\\\\/])(?:\\\\\\\\|[\\\\/]|[^\\s\"'`,;<>|?*\\r\\n])*)?)"
 
-var restJSON = "(?P<rest>[^\"\\r\\n]*)"
+var restJSON = "(?P<rest>(?:(?:\\\\\\\\|/)[^\"\\r\\n]*)?)"
 
 // ----- path helpers -----
+
+// segSplit splits a path into its kind and segments. Kinds:
+//
+//	"win"   drive-letter path (C:\Users\Bob), or a relative path with a windows hint
+//	"unc"   \\server\share\... (the leading \\ is part of the kind, not a segment)
+//	"posix" everything else
 func segSplit(p, hint string) (string, []string) {
 	p = strings.TrimSpace(p)
 	p = strings.Trim(p, "\"")
 	kind := ""
-	if winRootRe.MatchString(p) || strings.HasPrefix(p, "\\\\") {
+	if strings.HasPrefix(p, "\\\\") {
+		kind = "unc"
+	} else if winRootRe.MatchString(p) {
 		kind = "win"
 	} else if strings.HasPrefix(p, "/") {
 		kind = "posix"
@@ -41,10 +51,14 @@ func segSplit(p, hint string) (string, []string) {
 }
 
 func renderPath(kind string, segs []string, isJSON bool) string {
-	if kind == "win" {
-		sep := "\\"
+	switch kind {
+	case "win", "unc":
+		sep, lead := "\\", "\\\\"
 		if isJSON {
-			sep = "\\\\"
+			sep, lead = "\\\\", "\\\\\\\\"
+		}
+		if kind == "unc" {
+			return lead + strings.Join(segs, sep)
 		}
 		return strings.Join(segs, sep)
 	}
@@ -57,27 +71,54 @@ type Token struct {
 	reText, reJSON        *regexp.Regexp
 }
 
-func newToken(name, src, srcOS, dst string) *Token {
-	t := &Token{name: name, src: src, srcOS: srcOS, dst: dst}
-	if src == "" || dst == "" {
-		return t
-	}
+// tokenForms lists every spelling of a source path that can appear in a file:
+//
+//	windows  C:\Users\Bob, C:\\Users\\Bob (JSON-escaped), C:/Users/Bob, and the
+//	         Git-Bash / MSYS spelling /c/Users/Bob (matching is case-insensitive,
+//	         so /C/Users/Bob too)
+//	unc      \\nas\share, \\\\nas\\share (JSON-escaped), //nas/share -- the
+//	         leading slashes are part of the form, so they are consumed by a match
+//	         instead of being left in front of the rewritten path
+//	posix    /Users/bob
+func tokenForms(src, srcOS string) []string {
 	kind, segs := segSplit(src, srcOS)
 	formset := map[string]bool{}
-	if kind == "win" {
+	switch kind {
+	case "win":
 		formset[strings.Join(segs, "\\")] = true
 		formset[strings.Join(segs, "\\\\")] = true
 		formset[strings.Join(segs, "/")] = true
-	} else {
+		if len(segs) > 0 && len(segs[0]) == 2 && segs[0][1] == ':' {
+			gb := append([]string{strings.ToLower(segs[0][:1])}, segs[1:]...)
+			formset["/"+strings.Join(gb, "/")] = true
+		}
+	case "unc":
+		formset["\\\\"+strings.Join(segs, "\\")] = true
+		formset["\\\\\\\\"+strings.Join(segs, "\\\\")] = true
+		formset["//"+strings.Join(segs, "/")] = true
+	default:
 		formset["/"+strings.Join(segs, "/")] = true
 	}
 	forms := []string{}
 	for f := range formset {
 		forms = append(forms, f)
 	}
-	sort.Slice(forms, func(i, j int) bool { return len(forms[i]) > len(forms[j]) })
+	sort.Slice(forms, func(i, j int) bool {
+		if len(forms[i]) != len(forms[j]) {
+			return len(forms[i]) > len(forms[j])
+		}
+		return forms[i] < forms[j]
+	})
+	return forms
+}
+
+func newToken(name, src, srcOS, dst string) *Token {
+	t := &Token{name: name, src: src, srcOS: srcOS, dst: dst}
+	if src == "" || dst == "" {
+		return t
+	}
 	alts := []string{}
-	for _, f := range forms {
+	for _, f := range tokenForms(src, srcOS) {
 		alts = append(alts, regexp.QuoteMeta(f))
 	}
 	alt := "(?i)(?:" + strings.Join(alts, "|") + ")"
@@ -86,9 +127,42 @@ func newToken(name, src, srcOS, dst string) *Token {
 	return t
 }
 
+// segmentContinues reports whether text[i] continues the path segment that
+// ends just before it -- i.e. a token matched only PART of a name, as the
+// token C:\Users\Bob does inside C:\Users\Bobby. A '.' continues the segment
+// only when a name character follows ("Bob.old" vs a sentence ending "Bob.").
+//
+// Residual: whitespace ends a match, because prose ("files in C:\Users\Bob are")
+// is far more common than one user name extending another by a space
+// ("Bob" and "Bob Smith" on the same source machine).
+func segmentContinues(text string, i int) bool {
+	if i >= len(text) {
+		return false
+	}
+	c := text[i]
+	switch {
+	case c >= 0x80, c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		return true
+	case strings.IndexByte("_-~$#%+@&=!", c) >= 0:
+		return true
+	case c == '.':
+		return segmentContinues(text, i+1)
+	}
+	return false
+}
+
 func (t *Token) sub(text string, isJSON bool) string {
+	out, _ := t.subCount(text, isJSON)
+	return out
+}
+
+// subCount rewrites every occurrence of the token in text and reports how many
+// it rewrote. An occurrence counts only on a path-segment boundary: it must be
+// followed by a separator (any form, JSON-escaped included) or by the end of
+// the path.
+func (t *Token) subCount(text string, isJSON bool) (string, int) {
 	if t.reText == nil {
-		return text
+		return text, 0
 	}
 	re := t.reText
 	if isJSON {
@@ -96,13 +170,16 @@ func (t *Token) sub(text string, isJSON bool) string {
 	}
 	dk, dsegs := segSplit(t.dst, "")
 	var b strings.Builder
-	last := 0
+	last, n := 0, 0
 	for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
-		b.WriteString(text[last:m[0]])
 		rest := ""
 		if len(m) >= 4 && m[2] >= 0 {
 			rest = text[m[2]:m[3]]
 		}
+		if rest == "" && segmentContinues(text, m[1]) {
+			continue // matched only part of a longer name: leave it alone
+		}
+		b.WriteString(text[last:m[0]])
 		restSegs := []string{}
 		for _, s := range sepRe.Split(rest, -1) {
 			if s != "" {
@@ -112,9 +189,13 @@ func (t *Token) sub(text string, isJSON bool) string {
 		all := append(append([]string{}, dsegs...), restSegs...)
 		b.WriteString(renderPath(dk, all, isJSON))
 		last = m[1]
+		n++
+	}
+	if n == 0 {
+		return text, 0
 	}
 	b.WriteString(text[last:])
-	return b.String()
+	return b.String(), n
 }
 
 func orderTokens(tokens []*Token) []*Token {
@@ -128,24 +209,43 @@ func orderTokens(tokens []*Token) []*Token {
 	return out
 }
 
+func isJSONName(path string) bool {
+	l := strings.ToLower(path)
+	return strings.HasSuffix(l, ".json") || strings.HasSuffix(l, ".jsonl")
+}
+
+// rewriteBytes is the pure core of the path rewrite: it applies every token,
+// then the munged (project-directory) form of every token, and reports how many
+// replacements it made. It touches nothing on disk.
+func rewriteBytes(data []byte, isJSON bool, tokens []*Token) ([]byte, int) {
+	text := string(data)
+	total := 0
+	for _, t := range tokens {
+		var n int
+		text, n = t.subCount(text, isJSON)
+		total += n
+	}
+	for _, t := range tokens {
+		if t.src != "" && t.dst != "" {
+			var n int
+			text, n = replaceMunged(text, mungeCC(t.src), mungeCC(t.dst))
+			total += n
+		}
+	}
+	if total == 0 {
+		return data, 0
+	}
+	return []byte(text), total
+}
+
 func rewriteFile(path string, tokens []*Token) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
-	orig := string(data)
-	isJSON := strings.HasSuffix(strings.ToLower(path), ".json") || strings.HasSuffix(strings.ToLower(path), ".jsonl")
-	text := orig
-	for _, t := range tokens {
-		text = t.sub(text, isJSON)
-	}
-	for _, t := range tokens {
-		if t.src != "" && t.dst != "" {
-			text = replaceFold(text, mungeCC(t.src), mungeCC(t.dst))
-		}
-	}
-	if text != orig {
-		os.WriteFile(path, []byte(text), 0644)
+	out, n := rewriteBytes(data, isJSONName(path), tokens)
+	if n > 0 && string(out) != string(data) {
+		os.WriteFile(path, out, 0644)
 	}
 }
 
@@ -177,23 +277,78 @@ func mungeCC(p string) string {
 
 // replaceFold is a case-insensitive literal string replacement.
 func replaceFold(s, from, to string) string {
+	out, _ := replaceFoldBounded(s, from, to, nil)
+	return out
+}
+
+// replaceFoldBounded is replaceFold that only replaces an occurrence when ok
+// accepts it (ok == nil accepts all), and reports the count.
+func replaceFoldBounded(s, from, to string, ok func(s string, start, end int) bool) (string, int) {
 	if from == "" || from == to {
-		return s
+		return s, 0
 	}
 	lf := strings.ToLower(from)
 	ls := strings.ToLower(s)
+	if len(ls) != len(s) || len(lf) != len(from) {
+		// non-ASCII case folding changed a length: fall back to exact matching
+		lf, ls = from, s
+	}
 	var b strings.Builder
-	i := 0
+	i, n := 0, 0
 	for {
 		j := strings.Index(ls[i:], lf)
 		if j < 0 {
+			if n == 0 {
+				return s, 0
+			}
 			b.WriteString(s[i:])
-			return b.String()
+			return b.String(), n
 		}
-		b.WriteString(s[i : i+j])
+		st, en := i+j, i+j+len(from)
+		if ok != nil && !ok(s, st, en) {
+			b.WriteString(s[i : st+1])
+			i = st + 1
+			continue
+		}
+		b.WriteString(s[i:st])
 		b.WriteString(to)
-		i += j + len(from)
+		i = en
+		n++
 	}
+}
+
+func isAlnum(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// mungedBoundary accepts a munged-name occurrence only when it is a whole
+// prefix of a munged name: not preceded by a name character or '-' (so
+// "-Users-bob" is not found inside "-Volumes-x-Users-bob"), and followed by '-'
+// or the end of the name (so "-Users-Bob" is not found inside "-Users-Bobby").
+//
+// Residual: munging is lossy. "/Users/bob/x" and the different user
+// "/Users/bob-x" munge to the same "-Users-bob-x", and so do "Bob-by" and
+// "Bob/by"; no rule over the munged text alone can tell them apart.
+func mungedBoundary(s string, start, end int) bool {
+	if start > 0 && (isAlnum(s[start-1]) || s[start-1] == '-') {
+		return false
+	}
+	return end >= len(s) || !isAlnum(s[end])
+}
+
+// replaceMunged replaces the munged form of a source path with that of its
+// destination, on munged-name boundaries only.
+func replaceMunged(s, from, to string) (string, int) {
+	return replaceFoldBounded(s, from, to, mungedBoundary)
+}
+
+// mungedPrefixMatch reports whether dir name n starts with the munged path
+// from, on a boundary: n is exactly from, or continues with '-'.
+func mungedPrefixMatch(n, from string) bool {
+	if len(n) < len(from) || !strings.EqualFold(n[:len(from)], from) {
+		return false
+	}
+	return len(n) == len(from) || n[len(from)] == '-'
 }
 
 // renameMungedProjectDirs renames the children of every "projects" directory
@@ -227,7 +382,7 @@ func renameMungedProjectDirs(root string, tokens []*Token) {
 			}
 			n := e.Name()
 			for _, m := range maps {
-				if len(n) >= len(m.from) && strings.EqualFold(n[:len(m.from)], m.from) {
+				if mungedPrefixMatch(n, m.from) {
 					nn := m.to + n[len(m.from):]
 					if nn != n {
 						oldP, newP := filepath.Join(p, n), filepath.Join(p, nn)

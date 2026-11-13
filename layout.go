@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
+	"strings"
 )
 
 // ---------------------------------------------------------------------------
@@ -14,6 +16,14 @@ import (
 //   - Claude Desktop changelog
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Exclusion lists. Every walk in the tool takes its policy from a *Rules value
+// built by one of the constructors further down (exportRules, importRules,
+// userFilesRules, skillRules, dataRules), and every constructor is assembled
+// from the lists below -- so adding a name here is genuinely enough, and the
+// export filter, the import refusal and the counting/size passes cannot drift.
+// ---------------------------------------------------------------------------
+
 // secretDirs are directories holding live credentials for helper processes.
 // They are per-machine and short-lived, and the app re-creates them on demand.
 // They must never enter an archive and must never be restored -- including from
@@ -23,16 +33,27 @@ var secretDirs = map[string]bool{
 	"ccd-session-secrets": true,
 }
 
-// secretGlobs are file-name patterns holding live credentials or host identity.
+// secretGlobs are file-name patterns holding live credentials, key material,
+// host identity or the signed-in account. Refused at ANY depth, in every walk
+// (Claude's data folders and the user-files folder alike).
 //
 //	host-creds-<random-id>.json holds the resolved inference credential
 //	(bearer token or API key) plus the endpoint, for worker processes.
+//	link-key is per-pairing key material (0600) next to spaces-present markers.
+//	ssh-remote-server-state.json / remote-control-state.json hold remote
+//	pairing tokens and identities once remote sessions are used.
+//	.claude.json.<anything> are Claude Code's own backup / temp copies of
+//	~/.claude.json: full copies of the signed-in account (oauthAccount, userID).
+//	Only the file named exactly ".claude.json" travels, and only scrubbed.
 var secretGlobs = []string{
 	"host-creds-*.json",
 	".credentials.json", "*.credentials.json",
 	".audit-key", "*.audit-key",
+	"link-key",
 	"buddy-tokens.json",
 	"ant-device-registry.json", "ant-did",
+	"ssh-remote-server-state.json", "remote-control-state.json",
+	".claude.json.*", ".claude.json~", ".claude.json__backup__*",
 }
 
 // secretTrees are directory names that are machine-bound pairings rather than
@@ -41,15 +62,101 @@ var secretTrees = map[string]bool{
 	"ChromeNativeHost": true,
 }
 
-// topOnlyExcludeDirs are excluded ONLY at the top level of a captured root, and
-// only for the walks that opt in (see skipWalkDir's "/name" convention).
-// "claude-code" at the root of Claude's data folder is the downloaded,
-// architecture-specific runtime; deeper in the tree -- or anywhere in the user's
-// own folders -- the same name can legitimately be a plugin or their own code,
-// and must be kept.
-var topOnlyExcludeDirs = map[string]bool{
+// browserCredentialStores are Chromium's sign-in stores. Claude Desktop is an
+// Electron app, so its data folder holds the same files a browser profile does:
+// the cookie jar (session cookies), trust tokens and network state. These names
+// are reserved by Chromium, so they are refused at ANY depth inside Claude's own
+// data folders (a nested copy, e.g. in a webview partition, is the same kind of
+// store) -- but not in the user's own folders, where "Cookies" may be a recipe.
+var browserCredentialStores = []string{
+	"Cookies", "Cookies-journal",
+	"Trust Tokens", "Trust Tokens-journal",
+	"Network Persistent State",
+}
+
+// Depth-1-only names. These names are common deeper in the tree (a plugin's
+// config.json, a folder of the user's own called "sessions"), so they are
+// excluded ONLY as a direct child of the named root, and only for that root:
+// a Desktop-root rule never fires in the Claude Code root and vice versa, and
+// none of them fires in the user-files folder, the vault or a skill folder.
+// A name matches a file or a directory.
+
+// coreTopOnly applies to depth 1 of BOTH Claude roots.
+//
+//	claude-code: the downloaded, architecture-specific runtime. Deeper in the
+//	tree -- or anywhere in the user's own folders -- the same name can
+//	legitimately be a plugin or their own code, and must be kept.
+var coreTopOnly = map[string]bool{
 	"claude-code": true,
 }
+
+// desktopTopOnly applies to depth 1 of the Claude Desktop data folder only.
+//
+//	config.json   Electron app store: holds the oauth:tokenCache* keys
+//	Preferences   holds the webauthn metadata secret + device-id salt
+//	Local State   holds os_crypt.encrypted_key, the key that wraps the rest
+//	fcache        a cache FILE (the "fcache" entry in excludeDirs only ever
+//	              matched a directory, so the file used to travel)
+var desktopTopOnly = map[string]bool{
+	"config.json": true,
+	"Preferences": true,
+	"Local State": true,
+	"fcache":      true,
+}
+
+// codeTopOnly applies to depth 1 of the Claude Code home (~/.claude) only.
+//
+//	sessions  live per-process registry (<pid>.json) plus per-process key
+//	          files (<pid>.<hex>.key, 0600). Meaningless on another machine
+//	          and key material besides.
+var codeTopOnly = map[string]bool{
+	"sessions": true,
+}
+
+// desktopKeepIn lists, per top-level directory of the Claude Desktop data
+// folder, directory names that excludeDirs would otherwise drop below it.
+// "Claude Extensions/<ext>/node_modules" IS the installed extension: without it
+// the restored extension is registered as installed but cannot run.
+var desktopKeepIn = map[string]map[string]bool{
+	"Claude Extensions": {"node_modules": true},
+}
+
+// excludeDirs are directory names left out of Claude's data folders at any
+// depth on EXPORT: caches, logs, runtimes, VM images, and per-machine state.
+var excludeDirs = map[string]bool{
+	"Cache": true, "cache": true, "Code Cache": true, "GPUCache": true, "DawnCache": true,
+	"DawnGraphiteCache": true, "GraphiteDawnCache": true, "DawnWebGPUCache": true,
+	"ShaderCache": true, "GrShaderCache": true,
+	"blob_storage": true, "Service Worker": true, "Crashpad": true, "CrashpadMetrics": true,
+	"logs": true, "Log": true, "Local Storage": true, "Session Storage": true, "IndexedDB": true,
+	"Network": true, "Partitions": true, "component_crx_cache": true, "extensions_crx_cache": true,
+	"node_modules": true, ".git": true, ".bin": true, "vm_bundles": true,
+	"claude-code-vm": true, "pending-uploads": true, "sentry": true, "fcache": true,
+	"file-history": true, "debug": true, "telemetry": true, "statsig": true, "ide": true, "tasks": true,
+}
+
+// excludeGlobs are file-name patterns left out of Claude's data folders at any
+// depth on EXPORT (locks, logs, window state, server-side caches).
+var excludeGlobs = []string{"window-state.json", "cowork-clientdata-cache.json", "cowork-gb-cache.json",
+	"cowork-policy-limits-cache.json", "*.lock", "LOCK", "*.ldb", "*.log", "*.tmp", "*.old", ".DS_Store",
+	"Thumbs.db", "Singleton*", "*.sock", "lockfile", "history.jsonl"}
+
+// dataExcludeDirs / dataExcludeGlobs guard the user's own folders (vault,
+// user files): the filter is deliberately light.
+var dataExcludeDirs = map[string]bool{".git": true}
+
+var dataExcludeGlobs = []string{".DS_Store", "Thumbs.db", "*.tmp"}
+
+// coworkMergeSkip are TOP-LEVEL names of the Claude Desktop data folder that a
+// MERGE import leaves alone so the destination keeps its own (login, caches,
+// device identity). Replace mode restores the whole root, so it does not use
+// this list -- which is why every credential-bearing name ALSO sits in one of
+// the always-refused lists above.
+var coworkMergeSkip = map[string]bool{"window-state.json": true, "sentry": true, "pending-uploads": true,
+	"claude-code-vm": true, "Local Storage": true, "IndexedDB": true, "Session Storage": true, "Network": true,
+	"Cache": true, "Code Cache": true, "GPUCache": true, "DawnCache": true, "DawnGraphiteCache": true,
+	"GraphiteDawnCache": true, "DawnWebGPUCache": true, "ShaderCache": true, "GrShaderCache": true,
+	"blob_storage": true, "Service Worker": true, "Crashpad": true, "vm_bundles": true}
 
 // machineCoworkRoots records the Claude data folders this machine actually has,
 // as resolved at startup (including the Windows MSIX redirect and the non-C:
@@ -164,82 +271,172 @@ func userFilesDest(destHome, liveCoworkRoot string) string {
 	return current
 }
 
-func init() {
-	// Single source of truth: splice the secret lists into every exclusion set,
-	// so adding one entry above is genuinely enough.
-	for k := range secretDirs {
-		excludeDirs[k] = true
-		coworkMergeSkip[k] = true
-	}
-	for k := range secretTrees {
-		excludeDirs[k] = true
-		coworkMergeSkip[k] = true
-	}
-	for k := range topOnlyExcludeDirs {
-		excludeDirs["/"+k] = true // depth-1 of a captured root only
-		coworkMergeSkip[k] = true // and the merge loop skips it by name
-	}
-	for _, g := range secretGlobs {
-		if !matchGlobExact(excludeGlobs, g) {
-			excludeGlobs = append(excludeGlobs, g)
-		}
+// ---------------------------------------------------------------------------
+// Walk policies
+// ---------------------------------------------------------------------------
+
+// rootKind names which captured root a walk covers, so depth-1 rules fire only
+// in the root they belong to.
+type rootKind int
+
+const (
+	rootDesktop rootKind = iota // Claude Desktop data folder ("cowork")
+	rootCode                    // Claude Code home (~/.claude)
+)
+
+// Rules is one walk's exclusion policy. Every tree walk in the tool -- export,
+// import, counting and sizing -- decides through SkipDir / SkipFile, so the
+// counting pass and the writing pass cannot disagree.
+type Rules struct {
+	Dirs   map[string]bool            // directory names excluded at any depth
+	Globs  []string                   // entry-name globs excluded at any depth (files and dirs)
+	Top    map[string]bool            // exact names excluded only at depth 1 of THIS walk
+	KeepIn map[string]map[string]bool // top-level dir -> Dirs names that are kept below it
+	// ScrubClaudeJSON: a file named exactly ".claude.json" has the sign-in keys
+	// removed; one that does not parse is withheld (fail closed).
+	ScrubClaudeJSON bool
+	Warn            func(string) // optional: told about every withheld file
+}
+
+func (r *Rules) warn(f string, a ...interface{}) {
+	if r != nil && r.Warn != nil {
+		r.Warn(fmt.Sprintf(f, a...))
 	}
 }
 
-func matchGlobExact(list []string, want string) bool {
-	for _, g := range list {
-		if g == want {
-			return true
+// SkipDir reports whether the directory at rel (relative to the walk root,
+// named name) is left out together with everything below it.
+func (r *Rules) SkipDir(rel, name string) bool {
+	if r == nil || rel == "." || rel == "" {
+		return false
+	}
+	if rel == name && r.Top[name] {
+		return true
+	}
+	if matchGlob(name, r.Globs) {
+		return true
+	}
+	if r.Dirs[name] {
+		// a KeepIn exemption can never re-admit credential material
+		if top := firstSeg(rel); top != rel && r.KeepIn[top][name] && !isSecretName(name) {
+			return false
 		}
+		return true
 	}
 	return false
 }
 
-// importSkipDirs / importSkipGlobs are what import refuses to write, at every
-// depth, in BOTH merge and replace mode. They are derived from the export
-// exclusions so the two can never drift apart.
-func importSkipDirs() map[string]bool {
+// SkipFile reports whether the file at rel (relative to the walk root) is left
+// out.
+func (r *Rules) SkipFile(rel, name string) bool {
+	if r == nil {
+		return false
+	}
+	return (rel == name && r.Top[name]) || matchGlob(name, r.Globs)
+}
+
+func firstSeg(rel string) string {
+	rel = filepath.ToSlash(rel)
+	if i := strings.IndexByte(rel, '/'); i >= 0 {
+		return rel[:i]
+	}
+	return rel
+}
+
+func unionSets(sets ...map[string]bool) map[string]bool {
 	m := map[string]bool{}
-	for k := range secretDirs {
-		m[k] = true
-	}
-	for k := range secretTrees {
-		m[k] = true
-	}
-	return m
-}
-
-func importSkipGlobs() []string { return secretGlobs }
-
-// importSkipDirsRoot is for restores that walk a whole captured root (replace
-// mode). The per-entry merge loop must NOT use it: re-rooting the walk at each
-// top-level entry would move the depth-1 rule down a level and start dropping
-// plugins named "claude-code".
-func importSkipDirsRoot() map[string]bool {
-	m := importSkipDirs()
-	for k := range topOnlyExcludeDirs {
-		m["/"+k] = true
+	for _, s := range sets {
+		for k, v := range s {
+			if v {
+				m[k] = true
+			}
+		}
 	}
 	return m
 }
 
-// userFilesExcludeDirs / userFilesExcludeGlobs guard Claude's user-files folder.
-// It is the user's own content, so the filter is light -- but credential material
-// is refused here too, at every depth.
-func userFilesExcludeDirs() map[string]bool {
-	m := map[string]bool{}
-	for k := range dataExcludeDirs {
-		m[k] = true
+func concatGlobs(lists ...[]string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, l := range lists {
+		for _, g := range l {
+			if !seen[g] {
+				seen[g] = true
+				out = append(out, g)
+			}
+		}
 	}
-	for k := range secretDirs {
-		m[k] = true
-	}
-	return m
+	return out
 }
 
-func userFilesExcludeGlobs() []string {
-	return append(append([]string{}, dataExcludeGlobs...), secretGlobs...)
+func topOnlyFor(k rootKind) map[string]bool {
+	if k == rootDesktop {
+		return unionSets(coreTopOnly, desktopTopOnly)
+	}
+	return unionSets(coreTopOnly, codeTopOnly)
 }
+
+// exportRules is what EXPORT leaves out of a whole Claude root.
+func exportRules(k rootKind) *Rules {
+	r := &Rules{
+		Dirs:            unionSets(excludeDirs, secretDirs, secretTrees),
+		Globs:           concatGlobs(excludeGlobs, secretGlobs, browserCredentialStores),
+		Top:             topOnlyFor(k),
+		ScrubClaudeJSON: true,
+	}
+	if k == rootDesktop {
+		r.KeepIn = desktopKeepIn
+	}
+	return r
+}
+
+// importRules is what IMPORT refuses to write into a whole Claude root, in
+// BOTH merge and replace mode -- so an archive written by an older Migrator,
+// which still carried these, cannot put them back. Merge mode additionally
+// keeps the destination's own top-level login/cache entries (coworkMergeSkip).
+func importRules(k rootKind, merge bool) *Rules {
+	r := &Rules{
+		Dirs:            unionSets(secretDirs, secretTrees),
+		Globs:           concatGlobs(secretGlobs, browserCredentialStores),
+		Top:             topOnlyFor(k),
+		ScrubClaudeJSON: true,
+	}
+	if merge && k == rootDesktop {
+		r.Top = unionSets(r.Top, coworkMergeSkip)
+	}
+	return r
+}
+
+// userFilesRules guards Claude's user-files folder (export and import). It is
+// the user's own content, so the filter is light -- but credential material is
+// refused here too, at every depth.
+func userFilesRules() *Rules {
+	return &Rules{
+		Dirs:            unionSets(dataExcludeDirs, secretDirs, secretTrees),
+		Globs:           concatGlobs(dataExcludeGlobs, secretGlobs),
+		ScrubClaudeJSON: true,
+	}
+}
+
+// skillRules guards the skills_backup copy of each skill folder: the standard
+// exclusions and every secret name, but no depth-1 rules (a skill folder is not
+// a Claude root).
+func skillRules() *Rules {
+	return &Rules{
+		Dirs:            unionSets(excludeDirs, secretDirs, secretTrees),
+		Globs:           concatGlobs(excludeGlobs, secretGlobs, browserCredentialStores),
+		ScrubClaudeJSON: true,
+	}
+}
+
+// dataRules guards the user's own vaulted data folders: only VCS internals and
+// OS litter are left out.
+func dataRules() *Rules {
+	return &Rules{Dirs: unionSets(dataExcludeDirs), Globs: concatGlobs(dataExcludeGlobs)}
+}
+
+// noRules filters nothing (main-folder copies, plain counts).
+func noRules() *Rules { return &Rules{} }
 
 // inUserFiles reports whether a folder the user chose to vault already lives
 // inside Claude's user-files root, which the core backup captures in full.
