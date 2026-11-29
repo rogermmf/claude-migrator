@@ -1,3 +1,5 @@
+> **Notice (2026-11-28):** downloads are paused while we ship a security fix. Versions up to 3.30.0 can include saved sign-in credentials in an export archive. If you made an export with one of those versions, treat the archive as sensitive: do not share it, and rotate any keys or tokens it may contain. A fixed release will be published here.
+
 # Claude Migrator
 
 ![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white) ![License: MIT](https://img.shields.io/badge/license-MIT-green) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-blue)
