@@ -12,11 +12,15 @@ import (
 
 func defaultRoots(osn, home string) (string, string, string) {
 	if osn == "windows" {
-		ad := os.Getenv("APPDATA")
-		if ad == "" {
-			ad = filepath.Join(home, "AppData", "Roaming")
+		// Claude Desktop moved its data to %LOCALAPPDATA%\Claude-Data (Nov 2026);
+		// older and Store installs still use other folders. Prefer whichever
+		// one is live; fall back to the classic path when none exists yet.
+		ad := winAppData(home)
+		cowork := filepath.Join(ad, "Claude")
+		if live := pickLiveCoworkRoot(windowsCoworkCandidates(ad, winLocalAppData(home))); live != "" {
+			cowork = live
 		}
-		return filepath.Join(ad, "Claude"), filepath.Join(home, ".claude"), filepath.Join(home, ".claude.json")
+		return cowork, filepath.Join(home, ".claude"), filepath.Join(home, ".claude.json")
 	}
 	return filepath.Join(home, "Library", "Application Support", "Claude"),
 		filepath.Join(home, ".claude"), filepath.Join(home, ".claude.json")
@@ -427,27 +431,38 @@ func enumerateConnectors(coworkRoot, ccRoot, ccjson string) []string {
 		addMcp(readJSON(filepath.Join(ccRoot, "settings.json")))
 	}
 	// New layout (Jul 2026): Cowork connectors live per-session in
-	// remoteMcpServersConfig, not in claude_desktop_config.json.
+	// remoteMcpServersConfig, not in claude_desktop_config.json. Code-tab
+	// sessions (claude-code-sessions, Nov 2026) carry the same
+	// remoteMcpServersConfig[].name plus cliMcpAppServerNames[].
 	if coworkRoot != "" {
-		filepath.WalkDir(filepath.Join(coworkRoot, "local-agent-mode-sessions"), func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.HasPrefix(d.Name(), "local_") || !strings.HasSuffix(d.Name(), ".json") {
-				return nil
-			}
-			m := readJSON(p)
-			if m == nil {
-				return nil
-			}
-			if arr, _ := m["remoteMcpServersConfig"].([]interface{}); arr != nil {
-				for _, x := range arr {
-					if mm, _ := x.(map[string]interface{}); mm != nil {
-						if nm, _ := mm["name"].(string); nm != "" {
+		for _, sub := range []string{"local-agent-mode-sessions", "claude-code-sessions"} {
+			filepath.WalkDir(filepath.Join(coworkRoot, sub), func(p string, d os.DirEntry, err error) error {
+				if err != nil || d.IsDir() || !strings.HasPrefix(d.Name(), "local_") || !strings.HasSuffix(d.Name(), ".json") {
+					return nil
+				}
+				m := readJSON(p)
+				if m == nil {
+					return nil
+				}
+				if arr, _ := m["remoteMcpServersConfig"].([]interface{}); arr != nil {
+					for _, x := range arr {
+						if mm, _ := x.(map[string]interface{}); mm != nil {
+							if nm, _ := mm["name"].(string); nm != "" {
+								set[nm] = true
+							}
+						}
+					}
+				}
+				if arr, _ := m["cliMcpAppServerNames"].([]interface{}); arr != nil {
+					for _, x := range arr {
+						if nm, _ := x.(string); nm != "" {
 							set[nm] = true
 						}
 					}
 				}
-			}
-			return nil
-		})
+				return nil
+			})
+		}
 	}
 	out := []string{}
 	for k := range set {

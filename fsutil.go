@@ -69,11 +69,13 @@ func forEachKept(src string, r *Rules, fn func(p, rel string, data []byte)) {
 		rel, _ := filepath.Rel(src, p)
 		if d.IsDir() {
 			if r.SkipDir(rel, d.Name()) {
+				r.skipped(rel)
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		if r.SkipFile(rel, d.Name()) {
+			r.skipped(rel)
 			return nil
 		}
 		var data []byte
@@ -150,27 +152,35 @@ func writeFileBytes(d string, b []byte) error {
 // It returns nil (and no error) for a file too big or too binary to rewrite --
 // those are copied verbatim, so the staged file on disk IS the incoming bytes.
 func incomingBytes(p string, data []byte, tokens []*Token) ([]byte, error) {
+	b, _, _, err := incomingBytesN(p, data, tokens)
+	return b, err
+}
+
+// incomingBytesN is incomingBytes that also reports how many path replacements
+// the rewrite made and how many JSON files/lines the safety net left unchanged.
+// The dry-run planner and the real restore both go through it.
+func incomingBytesN(p string, data []byte, tokens []*Token) ([]byte, int, int, error) {
 	b := data
 	if b == nil {
 		fi, err := os.Stat(p)
 		if err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
 		if fi.Size() > maxRewriteBytes {
-			return nil, nil
+			return nil, 0, 0, nil
 		}
 		if b, err = os.ReadFile(p); err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
 	}
 	if !looksLikeTextBytes(b) {
 		if data != nil {
-			return b, nil
+			return b, 0, 0, nil
 		}
-		return nil, nil
+		return nil, 0, 0, nil
 	}
-	out, _ := rewriteBytes(b, isJSONName(p), tokens)
-	return out, nil
+	out, n, kept := rewriteForFile(b, p, tokens)
+	return out, n, kept, nil
 }
 
 // mergeTreeRewrite copies a staged tree into the live location, rewriting paths
@@ -178,34 +188,39 @@ func incomingBytes(p string, data []byte, tokens []*Token) ([]byte, error) {
 // by an older Migrator can contain credential material nested deep in the tree,
 // and a top-level-only filter would happily restore it. The walk always starts
 // at the root it is given, so depth-1 rules mean "directly under that root".
-func mergeTreeRewrite(staged, live string, tokens []*Token, r *Rules) {
+// It returns how many JSON files/lines were left un-rewritten by the safety net.
+func mergeTreeRewrite(staged, live string, tokens []*Token, r *Rules) int {
 	fi, err := os.Stat(staged)
 	if err != nil {
-		return
+		return 0
 	}
+	kept := 0
 	if !fi.IsDir() {
 		name := filepath.Base(staged)
 		if r.SkipFile(name, name) {
-			return
+			return 0
 		}
-		if b, err := incomingBytes(staged, nil, tokens); err == nil && b != nil {
+		if b, _, k, err := incomingBytesN(staged, nil, tokens); err == nil && b != nil {
 			writeFileBytes(live, b)
+			kept += k
 		} else if err == nil {
 			copyFile(staged, live)
 		}
-		return
+		return kept
 	}
 	forEachMergeWrite(staged, live, r, func(p, out string, data []byte) {
-		b, err := incomingBytes(p, data, tokens)
+		b, _, k, err := incomingBytesN(p, data, tokens)
 		if err != nil {
 			return
 		}
+		kept += k
 		if b != nil {
 			writeFileBytes(out, b)
 		} else {
 			copyFile(p, out)
 		}
 	})
+	return kept
 }
 
 // forEachMergeWrite enumerates exactly the (staged file -> live file) writes a

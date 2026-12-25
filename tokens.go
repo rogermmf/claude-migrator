@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,7 +18,12 @@ var winRootRe = regexp.MustCompile("^[A-Za-z]:")
 // a whole path segment or nothing (see Token.sub for the end-of-path case).
 var restText = "(?P<rest>(?:(?:\\\\\\\\|[\\\\/])(?:\\\\\\\\|[\\\\/]|[^\\s\"'`,;<>|?*\\r\\n])*)?)"
 
-var restJSON = "(?P<rest>(?:(?:\\\\\\\\|/)[^\"\\r\\n]*)?)"
+// In JSON text the rest may contain escaped backslashes (a \\ pair is one
+// separator) but stops at any OTHER escape. A path quoted inside a JSON string
+// -- "cmd": "cd \"C:\\Users\\Bob\\proj\" && ls" -- ends at the \" : consuming
+// that backslash as a separator would drop it and leave a bare quote, i.e. an
+// invalid JSON line (P3).
+var restJSON = "(?P<rest>(?:(?:\\\\\\\\|/)(?:\\\\\\\\|[^\"\\\\\\r\\n])*)?)"
 
 // ----- path helpers -----
 
@@ -238,24 +245,66 @@ func rewriteBytes(data []byte, isJSON bool, tokens []*Token) ([]byte, int) {
 	return []byte(text), total
 }
 
-func rewriteFile(path string, tokens []*Token) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return
+// rewriteForFile is rewriteBytes plus the JSON safety net (P3): a file named
+// *.json that parsed before the rewrite and would not parse after it is left
+// exactly as it was; for *.jsonl the same rule applies line by line. kept counts
+// the files/lines left unchanged for that reason. Pure: it touches nothing on disk.
+func rewriteForFile(data []byte, name string, tokens []*Token) (out []byte, n, kept int) {
+	l := strings.ToLower(name)
+	switch {
+	case strings.HasSuffix(l, ".jsonl"):
+		lines := bytes.SplitAfter(data, []byte("\n"))
+		var b bytes.Buffer
+		for _, ln := range lines {
+			nl, c := rewriteBytes(ln, true, tokens)
+			if c > 0 && json.Valid(bytes.TrimSpace(ln)) && !json.Valid(bytes.TrimSpace(nl)) {
+				nl, c = ln, 0
+				kept++
+			}
+			b.Write(nl)
+			n += c
+		}
+		if n == 0 {
+			return data, 0, kept
+		}
+		return b.Bytes(), n, kept
+	case strings.HasSuffix(l, ".json"):
+		o, c := rewriteBytes(data, true, tokens)
+		if c > 0 && json.Valid(data) && !json.Valid(o) {
+			return data, 0, 1
+		}
+		return o, c, 0
 	}
-	out, n := rewriteBytes(data, isJSONName(path), tokens)
-	if n > 0 && string(out) != string(data) {
-		os.WriteFile(path, out, 0644)
-	}
+	o, c := rewriteBytes(data, isJSONName(name), tokens)
+	return o, c, 0
 }
 
-func rewriteTree(root string, tokens []*Token) {
+// rewriteFile rewrites one file in place and reports how many replacements it
+// made and how many JSON files/lines the safety net left unchanged.
+func rewriteFile(path string, tokens []*Token) (int, int) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0
+	}
+	out, n, kept := rewriteForFile(data, path, tokens)
+	if n > 0 && !bytes.Equal(out, data) {
+		os.WriteFile(path, out, 0644)
+	}
+	return n, kept
+}
+
+// rewriteTree rewrites every text file under root; it returns the number of
+// JSON files/lines the safety net left unchanged.
+func rewriteTree(root string, tokens []*Token) int {
+	kept := 0
 	filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err == nil && !d.IsDir() && looksLikeText(p) {
-			rewriteFile(p, tokens)
+			_, k := rewriteFile(p, tokens)
+			kept += k
 		}
 		return nil
 	})
+	return kept
 }
 
 // mungeCC reproduces Claude Code's project-directory naming: every character
@@ -351,26 +400,42 @@ func mungedPrefixMatch(n, from string) bool {
 	return len(n) == len(from) || n[len(from)] == '-'
 }
 
-// renameMungedProjectDirs renames the children of every "projects" directory
-// under root whose names encode a source-machine absolute path (munged to
-// dashes) so they match this machine's paths. Covers both the embedded
-// per-session .claude homes inside Cowork sessions and the Claude Code home.
-func renameMungedProjectDirs(root string, tokens []*Token) {
-	type mp struct{ from, to string }
-	maps := []mp{}
+// mungeMap is one transcript-folder re-encoding: the munged form of an old
+// working folder and the munged form of the new one.
+type mungeMap struct{ from, to string }
+
+// dirRename is one planned rename of a child of a "projects" folder.
+type dirRename struct{ Parent, From, To string }
+
+func mungeMapsFromTokens(tokens []*Token) []mungeMap {
+	maps := []mungeMap{}
 	for _, t := range tokens {
 		if t.src == "" || t.dst == "" {
 			continue
 		}
-		f, d := mungeCC(t.src), mungeCC(t.dst)
-		if !strings.EqualFold(f, d) {
-			maps = append(maps, mp{f, d})
+		maps = append(maps, mungeMap{mungeCC(t.src), mungeCC(t.dst)})
+	}
+	return maps
+}
+
+// planMungedRenames lists -- without changing anything -- every child of a
+// "projects" folder under root whose name encodes a mapped folder (munged to
+// dashes, on a munged-name boundary) and the name it gets. The longest mapping
+// wins. Deeper folders come first, so applying the list in order never renames
+// a parent before its children. Both the import (and its dry run) and the
+// fixpaths repair use it.
+func planMungedRenames(root string, maps []mungeMap) []dirRename {
+	ms := []mungeMap{}
+	for _, m := range maps {
+		if m.from != "" && !strings.EqualFold(m.from, m.to) {
+			ms = append(ms, m)
 		}
 	}
-	if len(maps) == 0 {
-		return
+	out := []dirRename{}
+	if len(ms) == 0 || root == "" {
+		return out
 	}
-	sort.Slice(maps, func(i, j int) bool { return len(maps[i].from) > len(maps[j].from) })
+	sort.SliceStable(ms, func(i, j int) bool { return len(ms[i].from) > len(ms[j].from) })
 	filepath.WalkDir(root, func(p string, dd os.DirEntry, err error) error {
 		if err != nil || !dd.IsDir() || dd.Name() != "projects" {
 			return nil
@@ -381,25 +446,10 @@ func renameMungedProjectDirs(root string, tokens []*Token) {
 				continue
 			}
 			n := e.Name()
-			for _, m := range maps {
+			for _, m := range ms {
 				if mungedPrefixMatch(n, m.from) {
-					nn := m.to + n[len(m.from):]
-					if nn != n {
-						oldP, newP := filepath.Join(p, n), filepath.Join(p, nn)
-						if !exists(newP) {
-							os.Rename(oldP, newP)
-						} else {
-							// target already exists (e.g. a retry created it):
-							// move over anything it doesn't have yet.
-							if kids, _ := os.ReadDir(oldP); kids != nil {
-								for _, k := range kids {
-									if !exists(filepath.Join(newP, k.Name())) {
-										os.Rename(filepath.Join(oldP, k.Name()), filepath.Join(newP, k.Name()))
-									}
-								}
-							}
-							os.Remove(oldP)
-						}
+					if nn := m.to + n[len(m.from):]; nn != n {
+						out = append(out, dirRename{p, n, nn})
 					}
 					break
 				}
@@ -407,6 +457,43 @@ func renameMungedProjectDirs(root string, tokens []*Token) {
 		}
 		return nil
 	})
+	sort.SliceStable(out, func(i, j int) bool {
+		return strings.Count(out[i].Parent, string(os.PathSeparator)) > strings.Count(out[j].Parent, string(os.PathSeparator))
+	})
+	return out
+}
+
+// applyDirRename performs one planned rename. When the target already exists
+// (e.g. a retry created it) it moves over only what the target does not have
+// yet, and removes the old folder only if that left it empty.
+func applyDirRename(d dirRename) error {
+	oldP, newP := filepath.Join(d.Parent, d.From), filepath.Join(d.Parent, d.To)
+	if !exists(newP) {
+		return os.Rename(oldP, newP)
+	}
+	kids, err := os.ReadDir(oldP)
+	if err != nil {
+		return err
+	}
+	for _, k := range kids {
+		if !exists(filepath.Join(newP, k.Name())) {
+			if err := os.Rename(filepath.Join(oldP, k.Name()), filepath.Join(newP, k.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	os.Remove(oldP)
+	return nil
+}
+
+// renameMungedProjectDirs renames the children of every "projects" directory
+// under root whose names encode a source-machine absolute path (munged to
+// dashes) so they match this machine's paths. Covers both the embedded
+// per-session .claude homes inside Cowork sessions and the Claude Code home.
+func renameMungedProjectDirs(root string, tokens []*Token) {
+	for _, d := range planMungedRenames(root, mungeMapsFromTokens(tokens)) {
+		applyDirRename(d)
+	}
 }
 
 func norm(p string) string {

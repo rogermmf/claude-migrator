@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.32.0 (unreleased)
+
+**Fixed**
+- **Windows: current Cowork data could be missed.** Claude Desktop now keeps its
+  data in `%LOCALAPPDATA%\Claude-Data` (announced in its Nov 10, 2026 release
+  notes). The Migrator only looked in `%APPDATA%\Claude` and the MSIX redirect,
+  so an export on a moved PC could read the old copy or nothing. It now checks
+  `Claude-Data`, any data subfolder inside it, the classic folder and the MSIX
+  redirect, and picks the one written to most recently -- the app moves by
+  copying and can switch back, so "exists" is not "live". A folder that holds
+  only the `.user-data-left.*` marker is ignored. Not yet confirmed on a real
+  Windows PC.
+
 ## 3.31.0
 Audited against Claude Desktop's current storage layout (July 2026).
 

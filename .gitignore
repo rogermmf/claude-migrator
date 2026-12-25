@@ -5,3 +5,4 @@
 *.app/
 last_scan_debug.json
 .DS_Store
+/claude-migrator

@@ -328,6 +328,7 @@ func selftest() int {
 	check("replace mode writes cowork", isFile(filepath.Join(rto3, "cowork", "claude_desktop_config.json")))
 
 	selftestV332(check)
+	selftestWinRoots(check)
 
 	if fails == 0 {
 		fmt.Println("\nALL PASSED: 0 failed")

@@ -139,7 +139,9 @@ var excludeDirs = map[string]bool{
 // depth on EXPORT (locks, logs, window state, server-side caches).
 var excludeGlobs = []string{"window-state.json", "cowork-clientdata-cache.json", "cowork-gb-cache.json",
 	"cowork-policy-limits-cache.json", "*.lock", "LOCK", "*.ldb", "*.log", "*.tmp", "*.old", ".DS_Store",
-	"Thumbs.db", "Singleton*", "*.sock", "lockfile", "history.jsonl"}
+	"Thumbs.db", "Singleton*", "*.sock", "lockfile", "history.jsonl",
+	// originals kept beside a file by `fixpaths` (a local undo copy, never data)
+	"*.before-pathfix-*"}
 
 // dataExcludeDirs / dataExcludeGlobs guard the user's own folders (vault,
 // user files): the filter is deliberately light.
@@ -200,9 +202,22 @@ func isDefaultCoworkRoot(coworkRoot, home string) bool {
 	if norm(coworkRoot) == norm(def) {
 		return true
 	}
-	// Windows MSIX redirect of the same install
-	msix := filepath.Join(home, "AppData", "Local", "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Roaming", "Claude")
-	return norm(coworkRoot) == norm(msix)
+	// Windows: every folder this same install may use (Claude-Data and its
+	// subfolders, the classic folder, the MSIX redirect). An older copy left by
+	// a move is still this machine's own data.
+	for _, c := range windowsCoworkCandidates(filepath.Join(home, "AppData", "Roaming"), filepath.Join(home, "AppData", "Local")) {
+		if norm(coworkRoot) == norm(c) {
+			return true
+		}
+	}
+	if osName() == "windows" {
+		for _, c := range windowsCoworkCandidates(winAppData(home), winLocalAppData(home)) {
+			if norm(coworkRoot) == norm(c) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // userFilesRoot resolves the folder where Claude writes user-visible outputs:
@@ -296,6 +311,16 @@ type Rules struct {
 	// removed; one that does not parse is withheld (fail closed).
 	ScrubClaudeJSON bool
 	Warn            func(string) // optional: told about every withheld file
+	// Skipped is optional: told the root-relative path of every entry the rules
+	// leave out (a skipped directory once, not its contents). The dry run uses
+	// it to list what an import refuses to restore.
+	Skipped func(rel string)
+}
+
+func (r *Rules) skipped(rel string) {
+	if r != nil && r.Skipped != nil {
+		r.Skipped(filepath.ToSlash(rel))
+	}
 }
 
 func (r *Rules) warn(f string, a ...interface{}) {
@@ -449,3 +474,65 @@ func inUserFiles(src, userFiles string) bool {
 	}
 	return norm(src) == norm(userFiles) || isSub(src, userFiles)
 }
+
+// ---------------------------------------------------------------------------
+// Saved-folder registry (v3.32): the ONLY files and keys the foreign-path
+// detector reads and the `fixpaths` repair edits. Values are inspected by key,
+// never as free text -- tool descriptions and transcripts legitimately quote
+// other people's paths. Key paths: "a.b" nests, "x[]" is every element of an
+// array, "x{}" is every KEY of an object (the key is the path), "*" is any key.
+// ---------------------------------------------------------------------------
+
+type regRoot int
+
+const (
+	regDesktop regRoot = iota // under the Claude Desktop data folder
+	regCCJSON                 // the file ~/.claude.json itself
+)
+
+type registryFile struct {
+	Root  regRoot
+	Under string   // sub-folder walked recursively; "" = only the top of the root
+	Name  string   // file-name glob
+	Keys  []string // key paths holding a saved folder or file path
+	// CwdKeys are the keys whose value is a session's working folder. Claude
+	// stores that session's transcripts under projects/<mungeCC(value)>, so a
+	// repaired value also renames that folder.
+	CwdKeys []string
+}
+
+var pathRegistry = []registryFile{
+	{Root: regDesktop, Under: "local-agent-mode-sessions", Name: "local_*.json",
+		Keys:    []string{"cwd", "userSelectedFolders[]", "folderMountNames{}", "fsDetectedFiles[].hostPath"},
+		CwdKeys: []string{"cwd"}},
+	{Root: regDesktop, Under: "local-agent-mode-sessions", Name: "spaces.json",
+		Keys: []string{"spaces[].folders[].path"}},
+	{Root: regDesktop, Under: "local-agent-mode-sessions", Name: "scheduled-tasks.json",
+		Keys: []string{"scheduledTasks[].filePath", "scheduledTasks[].cwd", "scheduledTasks[].userSelectedFolders[]"}},
+	{Root: regDesktop, Under: "claude-code-sessions", Name: "local_*.json",
+		Keys:    []string{"cwd", "originCwd", "worktreePath", "shellFolders[]"},
+		CwdKeys: []string{"cwd", "originCwd"}},
+	{Root: regDesktop, Under: "claude-code-sessions", Name: "scheduled-tasks.json",
+		Keys: []string{"scheduledTasks[].filePath", "scheduledTasks[].cwd", "scheduledTasks[].userSelectedFolders[]"}},
+	{Root: regDesktop, Under: "", Name: "claude_desktop_config.json",
+		Keys: []string{"coworkUserFilesPath", "preferences.localAgentModeTrustedFolders[]",
+			"preferences.remoteFolderConsentMemory[]", "preferences.launchPreviewPersistedWorkspaces[]",
+			"preferences.remoteSessionFolderGrants.*[]", "preferences.routineFolderGrants.*.*",
+			"preferences.routineFolderGrants.*.*[]"}},
+	{Root: regCCJSON, Name: ".claude.json", Keys: []string{"projects{}"}, CwdKeys: []string{"projects{}"}},
+}
+
+// claudeProcessNames are the exact executable names of Claude Desktop and the
+// Claude Code CLI. Matching is exact (never a substring), so this tool's own
+// process ("ClaudeMigrator") and unrelated helpers never match. Windows names
+// compare case-insensitively, as Windows does.
+var claudeProcessNames = []string{"Claude", "claude", "Claude.exe", "claude.exe"}
+
+// Leftover restore copies made by earlier imports: replace mode moves a live
+// root aside as <root>__backup__<stamp>; merge mode copies what it overwrites
+// into ~/ClaudeMigratorPreRestore_<stamp>.
+const (
+	backupInfix       = "__backup__"
+	preRestorePrefix  = "ClaudeMigratorPreRestore_"
+	beforePathfixInfx = ".before-pathfix-"
+)

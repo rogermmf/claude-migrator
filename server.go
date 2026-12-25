@@ -75,11 +75,9 @@ func runUI() {
 		for c := 'D'; c <= 'Z'; c++ {
 			root := string(c) + ":" + string(os.PathSeparator)
 			if !isDir(cowork) {
-				for _, cand := range []string{filepath.Join(root, "Users", u, "AppData", "Roaming", "Claude"), filepath.Join(root, "Users", u, "AppData", "Local", "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Roaming", "Claude")} {
-					if isDir(cand) {
-						cowork = cand
-						break
-					}
+				uh := filepath.Join(root, "Users", u)
+				if live := pickLiveCoworkRoot(windowsCoworkCandidates(filepath.Join(uh, "AppData", "Roaming"), filepath.Join(uh, "AppData", "Local"))); live != "" {
+					cowork = live
 				}
 			}
 			if !isDir(cc) {
@@ -94,6 +92,12 @@ func runUI() {
 	// MSIX redirect and the non-C: drive sweep above) so the user-files fallbacks
 	// still apply to a perfectly normal install that is not on the default path
 	registerMachineCoworkRoot(cowork)
+	if osn == "windows" {
+		// an older copy left behind by Claude's own move is still this machine's data
+		for _, o := range otherCoworkRoots(windowsCoworkCandidates(winAppData(home), winLocalAppData(home)), cowork) {
+			registerMachineCoworkRoot(o)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/assets/finessed.png", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
@@ -173,7 +177,35 @@ func runUI() {
 		if uf := userFilesRoot(cowork, home); uf != "" {
 			soul += dirSizeExcluding(uf, userFilesRules())
 		}
-		writeJSONHTTP(w, map[string]interface{}{"projects": projects, "soulBytes": soul, "warnings": probeLayout(cowork)})
+		warns := probeLayout(cowork)
+		hw, foreign := healthWarnings(fixRoots{Cowork: cowork, ClaudeCode: cc, CCJSON: ccj}, liveHost())
+		writeJSONHTTP(w, map[string]interface{}{"projects": projects, "soulBytes": soul,
+			"warnings": append(warns, hw...), "foreignPaths": foreign})
+	})
+	mux.HandleFunc("/api/fixpaths", func(w http.ResponseWriter, r *http.Request) {
+		activeOps.Add(1)
+		defer activeOps.Add(-1)
+		var b struct{ DryRun, Confirm bool }
+		json.NewDecoder(r.Body).Decode(&b)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fl, _ := w.(http.Flusher)
+		cb := func(s string) {
+			io.WriteString(w, s+"\n")
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+		defer func() {
+			if rec := recover(); rec != nil {
+				cb(fmt.Sprintf("ERROR: %v", rec))
+			}
+		}()
+		if !b.DryRun && !b.Confirm {
+			cb("Please preview and confirm the repair first.")
+			return
+		}
+		// this machine's own Claude data: refuses while Claude is running
+		fixPaths(fixRoots{Cowork: cowork, ClaudeCode: cc, CCJSON: ccj}, liveHost(), true, b.DryRun, cb)
 	})
 	mux.HandleFunc("/api/export", func(w http.ResponseWriter, r *http.Request) {
 		activeOps.Add(1)
@@ -311,6 +343,7 @@ textarea{width:100%;height:62px;background:#15171a;color:#e6e6e6;border:1px soli
 <div id="panel-export">
  <div class="intro">Run this on the computer you are LEAVING. First scan your system, then pack Claude into a single .zip you carry to the other computer.</div>
  <div class="row" style="margin-top:4px"><button id="e_scan" class="scanbtn" onclick="scanConns()">Scan my system</button><span id="e_scanstatus" class="scanline">Not scanned yet &mdash; start here.</span></div><div id="e_warn"></div>
+ <div id="e_fix" class="hide intro"><b>Repair saved paths</b> &mdash; some of Claude's saved folder paths on this computer still point at another computer (left over from an earlier move). Preview first: it lists every change and writes nothing. The repair only rewrites a path when the folder it maps to exists here, keeps each changed file's original next to it (<span class="ex">*.before-pathfix-*</span>), and refuses while Claude is running &mdash; quit Claude Desktop and any Claude Code terminal first.<div class="row" style="margin-top:8px"><button class="sec" onclick="doFix(true)">Preview repair</button><button id="e_fixgo" onclick="doFix(false)" disabled title="Preview first">Repair saved paths</button></div></div>
  <div class="note">Your claude.ai chats, <b>Claude Design</b> projects and <b>remote (cloud) Cowork sessions</b> live in your Claude account and follow you to any device automatically &mdash; this tool backs up what lives on <i>this computer</i>: local Cowork and Code sessions, project memory, skills, plugins, artifacts and scheduled tasks. Connector logins are machine-bound and are <b>not</b> migrated (prevents cross-machine mixing); after import you&rsquo;ll get a list of connectors to reconnect. Credentials are never written into the backup.</div>
  <div class="chkhelp" style="margin-left:0">This only <b>reads</b> your computer to find your projects, their connected folders and total size. It never changes, moves or deletes any file. Everything below stays locked until the scan finishes.</div>
  <div id="e_gate" class="gated">
@@ -372,9 +405,10 @@ function fmtBytes(n){n=parseInt(n||0);if(!n)return "0 B";var u=["B","KB","MB","G
 function connToggle(){var on=document.getElementById("e_conn").checked;document.getElementById("e_connopts").className=on?"":"hide";connModeChanged();}
 function connModeChanged(){var on=document.getElementById("e_conn").checked;var mode=document.getElementById("e_connmode").value;var showTree=on&&mode=="partial";document.getElementById("e_treebox").className=showTree?"":"hide";if(showTree){document.querySelectorAll(".tfold input").forEach(function(c){c.disabled=(c.getAttribute("data-exists")!="1");});}recalcTotal();}
 function recalcTotal(){var el=document.getElementById("e_total");if(!el)return;var on=document.getElementById("e_conn").checked;var mode=document.getElementById("e_connmode").value;var t=SOUL,note="Claude core only";if(on&&mode=="all"){t=SOUL+ALLSIZE;note="core + all connected folders";}else if(on){var add=0,k=0;document.querySelectorAll(".tfold input:checked").forEach(function(c){add+=parseInt(c.getAttribute("data-bytes")||"0");k++;});t=SOUL+add;note="core + "+k+" folder"+(k==1?"":"s");}el.textContent="Backup size: "+fmtBytes(t)+" · "+note;}
-async function scanConns(){var st=document.getElementById("e_scanstatus");var sb=document.getElementById("e_scan");st.textContent="Scanning… large folders take a moment.";sb.disabled=true;var box=document.getElementById("e_treebox");box.textContent="Scanning…";try{var r=await fetch("/api/scan");var j=await r.json();SOUL=parseInt(j.soulBytes||0);var proj=j.projects||[];box.innerHTML="";var scopes={};proj.forEach(function(p){(scopes[p.scope]=scopes[p.scope]||[]).push(p);});var nf=0,np=0,uniq={};Object.keys(scopes).forEach(function(sc){var h=document.createElement("div");h.className="tscope";h.textContent=sc+" projects";box.appendChild(h);scopes[sc].forEach(function(p){np++;var ph=document.createElement("div");ph.className="tproj";ph.textContent=p.name;box.appendChild(ph);var fs=p.folders||[];if(!fs.length){var nn=document.createElement("div");nn.className="tnote";nn.textContent="no connected folder — context + conversations copied by default";box.appendChild(nn);return;}fs.forEach(function(f){nf++;var row=document.createElement("label");row.className="tfold";var cb=document.createElement("input");cb.type="checkbox";cb.value=f.path;cb.setAttribute("data-bytes",f.bytes||0);cb.setAttribute("data-exists",f.exists?"1":"0");cb.checked=!!f.exists;cb.onchange=recalcTotal;var nm=document.createElement("span");nm.className="nm";nm.textContent=f.path+(f.exists?"":" (missing)");var sz=document.createElement("span");sz.className="sz";sz.textContent=f.exists?fmtBytes(f.bytes):"";row.appendChild(cb);row.appendChild(nm);row.appendChild(sz);box.appendChild(row);if(f.exists&&!(f.path in uniq))uniq[f.path]=parseInt(f.bytes||0);});});});ALLSIZE=0;Object.keys(uniq).forEach(function(k){ALLSIZE+=uniq[k];});var opt=document.querySelector('#e_connmode option[value=all]');if(opt)opt.textContent="All of it ("+fmtBytes(ALLSIZE)+")";st.textContent="Done — "+np+" project(s), "+nf+" connected folder(s). Claude core ≈ "+fmtBytes(SOUL)+".";document.getElementById("e_gate").classList.remove("gated");connToggle();var wv=document.getElementById("e_warn");if(wv){wv.innerHTML="";(j.warnings||[]).forEach(function(wm){var dw=document.createElement("div");dw.className="warnline";dw.textContent="\u26a0 "+wm;wv.appendChild(dw);});}}catch(e){st.textContent="Scan failed: "+e;}sb.disabled=false;}
+async function scanConns(){var st=document.getElementById("e_scanstatus");var sb=document.getElementById("e_scan");st.textContent="Scanning… large folders take a moment.";sb.disabled=true;var box=document.getElementById("e_treebox");box.textContent="Scanning…";try{var r=await fetch("/api/scan");var j=await r.json();SOUL=parseInt(j.soulBytes||0);var proj=j.projects||[];box.innerHTML="";var scopes={};proj.forEach(function(p){(scopes[p.scope]=scopes[p.scope]||[]).push(p);});var nf=0,np=0,uniq={};Object.keys(scopes).forEach(function(sc){var h=document.createElement("div");h.className="tscope";h.textContent=sc+" projects";box.appendChild(h);scopes[sc].forEach(function(p){np++;var ph=document.createElement("div");ph.className="tproj";ph.textContent=p.name;box.appendChild(ph);var fs=p.folders||[];if(!fs.length){var nn=document.createElement("div");nn.className="tnote";nn.textContent="no connected folder — context + conversations copied by default";box.appendChild(nn);return;}fs.forEach(function(f){nf++;var row=document.createElement("label");row.className="tfold";var cb=document.createElement("input");cb.type="checkbox";cb.value=f.path;cb.setAttribute("data-bytes",f.bytes||0);cb.setAttribute("data-exists",f.exists?"1":"0");cb.checked=!!f.exists;cb.onchange=recalcTotal;var nm=document.createElement("span");nm.className="nm";nm.textContent=f.path+(f.exists?"":" (missing)");var sz=document.createElement("span");sz.className="sz";sz.textContent=f.exists?fmtBytes(f.bytes):"";row.appendChild(cb);row.appendChild(nm);row.appendChild(sz);box.appendChild(row);if(f.exists&&!(f.path in uniq))uniq[f.path]=parseInt(f.bytes||0);});});});ALLSIZE=0;Object.keys(uniq).forEach(function(k){ALLSIZE+=uniq[k];});var opt=document.querySelector('#e_connmode option[value=all]');if(opt)opt.textContent="All of it ("+fmtBytes(ALLSIZE)+")";st.textContent="Done — "+np+" project(s), "+nf+" connected folder(s). Claude core ≈ "+fmtBytes(SOUL)+".";document.getElementById("e_gate").classList.remove("gated");connToggle();var wv=document.getElementById("e_warn");if(wv){wv.innerHTML="";(j.warnings||[]).forEach(function(wm){var dw=document.createElement("div");dw.className="warnline";dw.textContent="\u26a0 "+wm;wv.appendChild(dw);});}document.getElementById("e_fix").className=(j.foreignPaths>0)?"intro":"hide";document.getElementById("e_fixgo").disabled=true;}catch(e){st.textContent="Scan failed: "+e;}sb.disabled=false;}
 async function showDrives(){var r=await fetch("/api/drives");var j=await r.json();var list=document.getElementById("plist");list.innerHTML="";document.getElementById("pcur").textContent="Drives / locations";(j.drives||[]).forEach(function(d){var el=document.createElement("div");el.className="pitem";el.textContent="[drive] "+d;el.onclick=function(){openAt(d);};list.appendChild(el);});}
 async function streamBar(url,body,barId,fillId){var L=document.getElementById("log");L.textContent="Working…";var bar=document.getElementById(barId),fill=document.getElementById(fillId);bar.style.display="block";fill.style.width="0%";var pctEl=document.getElementById(barId+"_pct"),stEl=document.getElementById(barId+"_stage");if(pctEl){pctEl.style.display="inline";pctEl.textContent="0%";}if(stEl){stEl.style.display="none";stEl.textContent="";}var r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});var rd=r.body.getReader(),dec=new TextDecoder(),bufp="",log="";while(true){var x=await rd.read();if(x.done)break;bufp+=dec.decode(x.value,{stream:true});var lines=bufp.split("\n");bufp=lines.pop();lines.forEach(function(ln){var m=ln.match(/^@@P@@(\d+)$/);if(m){fill.style.width=m[1]+"%";if(pctEl)pctEl.textContent=m[1]+"%";}else{var st=ln.match(/^@@S@@(.*)$/);if(st){if(stEl){stEl.style.display="block";stEl.textContent=st[1];}}else{var pp=ln.match(/^@@POP@@(.*)$/);if(pp){try{showConnPopup(JSON.parse(pp[1]));}catch(e){}}else{log+=ln+"\n";}}}});L.textContent=log;L.scrollTop=L.scrollHeight;}if(bufp)L.textContent=log+bufp;fill.style.width="100%";if(pctEl)pctEl.textContent="100%";if(stEl)stEl.style.display="none";}
 function doExport(){var on=document.getElementById("e_conn").checked;var mode=on?document.getElementById("e_connmode").value:"core";var folders=[];if(mode=="partial"){document.querySelectorAll(".tfold input:checked").forEach(function(c){folders.push(c.value);});}streamBar("/api/export",{cowork:gv("e_cowork"),claudeCode:gv("e_cc"),outDir:gv("e_out"),includeSkills:true,mode:mode,folders:folders},"e_bar","e_barfill");}
+async function doFix(dry){if(!dry&&!confirm("Repair Claude's saved folder paths now?\n\nQuit Claude Desktop and every Claude Code terminal first. Each changed file keeps its original next to it (*.before-pathfix-*)."))return;await streamBar("/api/fixpaths",{dryRun:!!dry,confirm:!dry},"e_bar","e_barfill");if(dry)document.getElementById("e_fixgo").disabled=false;}
 function doImport(dry){streamBar("/api/import",{pkgDir:gv("i_pkg"),merge:document.getElementById("i_merge").checked,dryRun:!!dry},"i_bar","i_barfill");}
 </script></body></html>`
